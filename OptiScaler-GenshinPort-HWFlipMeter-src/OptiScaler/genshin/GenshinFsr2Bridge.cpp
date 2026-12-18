@@ -45,13 +45,37 @@ namespace
     constexpr std::uint32_t k_halton_phases = 8;
 
     NVSDK_NGX_Parameter* g_params = nullptr;
-    NVSDK_NGX_Handle* g_handle = nullptr;
 
-    std::uint32_t g_lastRw = 0, g_lastRh = 0, g_lastOw = 0, g_lastOh = 0;
-    // Dimensions the current NGX feature was actually created with.
-    std::uint32_t g_featureRw = 0, g_featureRh = 0, g_featureOw = 0, g_featureOh = 0;
+    // One independent NGX feature (temporal history) per concurrently active
+    // view. The game runs FSR2 once per view per frame (split screen /
+    // multi-camera scenes: 2 evals per frame into two different color SRVs).
+    // Feeding both views through a single feature interleaves their histories
+    // (view A, view B, view A, ...) and smears one view's previous frame over
+    // the other -> blue ghosting.
+    //
+    // Slots must NOT be tied one-to-one to the color SRV pointer: the game
+    // allocates a fresh FSR2 color target for almost every UI screen / scene
+    // change, and NVSDK ReleaseFeature takes ~500 ms on the render thread
+    // (visible hitch when opening the character screen / closing the map).
+    // A new key is therefore only given its own slot when another view was
+    // already evaluated in the same canvas frame; a sequential view switch
+    // repurposes the primary slot and resets its history.
+    struct FeatureSlot
+    {
+        std::uintptr_t key = 0; // 0 = free slot
+        NVSDK_NGX_Handle* handle = nullptr;
+        std::uint32_t featureRw = 0, featureRh = 0, featureOw = 0, featureOh = 0;
+        std::uint32_t lastRw = 0, lastRh = 0;
+        std::uint64_t evalCount = 0;
+        std::uint64_t lastUseSeq = 0;
+        std::uint64_t lastFrameId = 0;
+        std::uint64_t lastEvalMs = 0;
+    };
+    constexpr int kMaxSlots = 4;
+    FeatureSlot g_slots[kMaxSlots];
+    std::uint64_t g_useSeq = 0;
+    std::uint64_t g_totalEvals = 0;
     std::uint64_t g_lastCaptureGeneration = 0;
-    std::uint64_t g_evalCount = 0;
 
     // Resolve a view to its underlying ID3D11Resource with a proper AddRef we own.
     template <typename ViewT>
@@ -64,7 +88,7 @@ namespace
         return res;
     }
 
-    bool InitFeature(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap)
+    bool InitFeature(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap, FeatureSlot& slot)
     {
         if (ctx == nullptr)
             return false;
@@ -136,22 +160,24 @@ namespace
                          NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
         g_params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, initFlags);
 
-        auto result = NVSDK_NGX_D3D11_CreateFeature(ctx, NVSDK_NGX_Feature_SuperSampling, g_params, &g_handle);
-        if (result != NVSDK_NGX_Result_Success || g_handle == nullptr)
+        auto result = NVSDK_NGX_D3D11_CreateFeature(ctx, NVSDK_NGX_Feature_SuperSampling, g_params, &slot.handle);
+        if (result != NVSDK_NGX_Result_Success || slot.handle == nullptr)
         {
-            LOG_ERROR("[GenshinFsr2] CreateFeature failed: {:X} upscaler={}", (UINT) result, (int) upscaler);
+            LOG_ERROR("[GenshinFsr2] CreateFeature failed: {:X} upscaler={} view={:x}", (UINT) result, (int) upscaler, slot.key);
+            slot.handle = nullptr;
             return false;
         }
 
         // Remember the dimensions this NGX feature was created for. A resize must
         // rebuild it (Bridge NgxBackend.cpp:6216-6247 does Release + CreateFeature).
-        g_featureRw = cap.render_width;
-        g_featureRh = cap.render_height;
-        g_featureOw = cap.output_width;
-        g_featureOh = cap.output_height;
+        slot.featureRw = cap.render_width;
+        slot.featureRh = cap.render_height;
+        slot.featureOw = cap.output_width;
+        slot.featureOh = cap.output_height;
 
-        LOG_INFO("[GenshinFsr2] CreateFeature OK handle={} render={}x{} output={}x{} upscaler={}",
-                 g_handle->Id, cap.render_width, cap.render_height, cap.output_width, cap.output_height, (int) upscaler);
+        LOG_INFO("[GenshinFsr2] CreateFeature OK handle={} view={:x} render={}x{} output={}x{} upscaler={}",
+                 slot.handle->Id, slot.key, cap.render_width, cap.render_height, cap.output_width, cap.output_height,
+                 (int) upscaler);
         return true;
     }
 
@@ -160,15 +186,15 @@ namespace
     // capability params leaves the feature's internal history/resources at the old
     // size. That mismatch is a strong candidate for the 0xc0000409 crash right after
     // Genshin switched 2304x1296 -> 3456x1944.
-    bool EnsureFeatureSize(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap)
+    bool EnsureFeatureSize(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap, FeatureSlot& slot)
     {
-        if (g_handle == nullptr)
-            return InitFeature(ctx, cap);
+        if (slot.handle == nullptr)
+            return InitFeature(ctx, cap, slot);
 
         const bool outputChanged =
-            (g_featureOw != cap.output_width || g_featureOh != cap.output_height);
+            (slot.featureOw != cap.output_width || slot.featureOh != cap.output_height);
         const bool renderChanged =
-            (g_featureRw != cap.render_width || g_featureRh != cap.render_height);
+            (slot.featureRw != cap.render_width || slot.featureRh != cap.render_height);
 
         if (!outputChanged && !renderChanged)
             return true;
@@ -181,33 +207,123 @@ namespace
         // every frame from DLSS.Render.Subrect.Dimensions — so a render-only
         // change needs no rebuild at all (with DynamicResolution enabled).
         // EvaluateFrame already emits Reset=1 on the first frame whose render
-        // size differs from g_lastRw/g_lastRh, so stale history is discarded
+        // size differs from slot.lastRw/slot.lastRh, so stale history is discarded
         // without the expensive teardown.
         if (!outputChanged && Config::Instance()->GenshinKeepFeatureOnResize.value_or_default())
         {
-            LOG_INFO("[GenshinFsr2] render resized {}x{}->{}x{}, keeping feature (dynamic resolution)",
-                     g_featureRw, g_featureRh, cap.render_width, cap.render_height);
-            g_featureRw = cap.render_width;
-            g_featureRh = cap.render_height;
+            LOG_INFO("[GenshinFsr2] render resized {}x{}->{}x{}, keeping feature (dynamic resolution) view={:x}",
+                     slot.featureRw, slot.featureRh, cap.render_width, cap.render_height, slot.key);
+            slot.featureRw = cap.render_width;
+            slot.featureRh = cap.render_height;
             return true;
         }
 
         // Output/display size really changed — the feature's output resources
         // must match, so a full Release + Create is required.
-        LOG_WARN("[GenshinFsr2] output resized {}x{}->{}x{} (or keep disabled), releasing + recreating feature",
-                 g_featureOw, g_featureOh, cap.output_width, cap.output_height);
+        LOG_WARN("[GenshinFsr2] output resized {}x{}->{}x{} (or keep disabled), releasing + recreating feature view={:x}",
+                 slot.featureOw, slot.featureOh, cap.output_width, cap.output_height, slot.key);
 
-        auto rel = NVSDK_NGX_D3D11_ReleaseFeature(g_handle);
+        auto rel = NVSDK_NGX_D3D11_ReleaseFeature(slot.handle);
         LOG_INFO("[GenshinFsr2] ReleaseFeature result: {:X}", (UINT) rel);
-        g_handle = nullptr;
-        g_evalCount = 0;
+        slot.handle = nullptr;
+        slot.evalCount = 0;
 
-        return InitFeature(ctx, cap);
+        return InitFeature(ctx, cap, slot);
     }
 
-    void EvaluateFrame(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap)
+    FeatureSlot* AcquireSlot(std::uintptr_t key, std::uint64_t frameId)
     {
-        if (ctx == nullptr || g_handle == nullptr || g_params == nullptr)
+        if (key == 0)
+            return nullptr;
+        const std::uint64_t now = static_cast<std::uint64_t>(GetTickCount64());
+
+        for (auto& s : g_slots)
+        {
+            if (s.key == key)
+            {
+                // Same view returning after a pause (scene / UI switch): its
+                // history is stale, force Reset=1 on the next Evaluate.
+                if (s.evalCount > 0 && now - s.lastEvalMs > 250)
+                    s.evalCount = 0;
+                s.lastFrameId = frameId;
+                s.lastEvalMs = now;
+                return &s;
+            }
+        }
+
+        bool concurrent = false;
+        for (auto& s : g_slots)
+        {
+            if (s.key != 0 && s.lastFrameId == frameId)
+            {
+                concurrent = true;
+                break;
+            }
+        }
+
+        FeatureSlot* target = nullptr;
+        if (!concurrent)
+        {
+            // Sequential view switch (UI screen, map, cutscene...): take over
+            // the most recently used slot and reuse its NGX handle.
+            for (auto& s : g_slots)
+                if (s.key != 0 && (target == nullptr || s.lastUseSeq > target->lastUseSeq))
+                    target = &s;
+        }
+        else
+        {
+            // Another view is already being evaluated in this same game frame:
+            // allocate a free slot, else repurpose a slot not used this frame.
+            for (auto& s : g_slots)
+                if (s.key == 0)
+                {
+                    target = &s;
+                    break;
+                }
+            if (target == nullptr)
+            {
+                for (auto& s : g_slots)
+                    if (s.lastFrameId != frameId &&
+                        (target == nullptr || s.lastUseSeq < target->lastUseSeq))
+                        target = &s;
+            }
+        }
+
+        if (target == nullptr)
+        {
+            // Every slot is already busy in this same frame: only reachable
+            // with more than kMaxSlots simultaneous views. Evict LRU.
+            target = &g_slots[0];
+            for (auto& s : g_slots)
+                if (s.lastUseSeq < target->lastUseSeq)
+                    target = &s;
+            if (target->handle != nullptr)
+            {
+                NVSDK_NGX_D3D11_ReleaseFeature(target->handle);
+                LOG_INFO("[GenshinFsr2] evicting view={:x} for new view={:x}", target->key, key);
+            }
+            else if (target->key != 0)
+            {
+                LOG_INFO("[GenshinFsr2] replacing failed view={:x} with view={:x}", target->key, key);
+            }
+            target->handle = nullptr;
+            target->featureRw = target->featureRh = target->featureOw = target->featureOh = 0;
+        }
+
+        // If the repurposed slot already owns a feature, keep the handle (no
+        // Release/Create). evalCount=0 makes the next Evaluate pass Reset=1, so
+        // no history leaks from the previous view.
+        target->key = key;
+        target->evalCount = 0;
+        target->lastRw = target->lastRh = 0;
+        target->lastFrameId = frameId;
+        target->lastEvalMs = now;
+        return target;
+    }
+
+    void EvaluateFrame(ID3D11DeviceContext* ctx, const Dx11Fsr2Capture::Capture& cap, FeatureSlot& slot)
+    {
+        if (ctx == nullptr || slot.handle == nullptr || g_params == nullptr)
             return;
 
         g_params->Set(NVSDK_NGX_Parameter_Width, cap.render_width);
@@ -225,7 +341,7 @@ namespace
         // miHoYo's integrity check flagged as "client damaged (2,0,4)".
         // Phase is driven by our own evaluate counter; on feature recreation
         // g_evalCount resets to 0, matching the game's own jitter restart.
-        std::uint32_t phase = (g_evalCount % k_halton_phases) + 1;
+        std::uint32_t phase = (slot.evalCount % k_halton_phases) + 1;
         float jitterX = -Halton(phase, 2) + 0.5f;
         float jitterY = -Halton(phase, 3) + 0.5f;
         const char* jitterSource = "synth";
@@ -261,9 +377,9 @@ namespace
         // Log the exact value we hand to FSR for the first few frames so the
         // amplitude (±0.5), per-frame variation and 8-phase period are visible.
         // Once-only at startup — no periodic logging (that caused the 2s stutter).
-        if (g_evalCount < 16)
+        if (g_totalEvals < 16)
             LOG_INFO("[GenshinJitter] frame={} phase={} src={} probe={} cbNorm=({:.6f},{:.6f}) cbValid={} jit=({:.6f},{:.6f})",
-                     g_evalCount, phase, jitterSource, probe,
+                     slot.evalCount, phase, jitterSource, probe,
                      cap.cb_jitter_x, cap.cb_jitter_y, cap.cb_jitter_valid ? 1 : 0,
                      jitterX, jitterY);
 
@@ -289,8 +405,8 @@ namespace
         // This is a probe only — never leave it enabled in production.
         bool forceReset = Config::Instance()->GenshinForceReset.value_or_default();
         g_params->Set(NVSDK_NGX_Parameter_Reset,
-                      (forceReset || g_evalCount == 0 ||
-                       (g_lastRw != cap.render_width || g_lastRh != cap.render_height)) ? 1 : 0);
+                      (forceReset || slot.evalCount == 0 ||
+                       (slot.lastRw != cap.render_width || slot.lastRh != cap.render_height)) ? 1 : 0);
 
         // Resolve resources with AddRef we own; NGX Evaluate consumes them.
         ID3D11Resource* color = ResolveResource(cap.color_srv);
@@ -374,12 +490,12 @@ namespace
 
         State::Instance().setInputApiName = ApiUpscalerInput::FSR2X_DX11;
 
-        auto result = NVSDK_NGX_D3D11_EvaluateFeature(ctx, g_handle, g_params, nullptr);
+        auto result = NVSDK_NGX_D3D11_EvaluateFeature(ctx, slot.handle, g_params, nullptr);
         if (result != NVSDK_NGX_Result_Success)
-            LOG_WARN("[GenshinFsr2] Evaluate failed: {:X} frame={}", (UINT) result, g_evalCount);
-        else if (g_evalCount < 3)
+            LOG_WARN("[GenshinFsr2] Evaluate failed: {:X} frame={} view={:x}", (UINT) result, slot.evalCount, slot.key);
+        else if (g_totalEvals < 6)
             LOG_INFO("[GenshinFsr2] Evaluate OK frame={} render={}x{} out={}x{} phase={} jitPx={},{} mask={} gen={}",
-                     g_evalCount, cap.render_width, cap.render_height, cap.output_width, cap.output_height,
+                     slot.evalCount, cap.render_width, cap.render_height, cap.output_width, cap.output_height,
                      phase, jitterX, jitterY, mask != nullptr, cap.generation);
 
         // Release our references after Evaluate consumed them.
@@ -389,11 +505,12 @@ namespace
         output->Release();
         if (mask) mask->Release();
 
-        g_lastRw = cap.render_width;
-        g_lastRh = cap.render_height;
-        g_lastOw = cap.output_width;
-        g_lastOh = cap.output_height;
-        ++g_evalCount;
+        slot.lastRw = cap.render_width;
+        slot.lastRh = cap.render_height;
+        slot.lastUseSeq = ++g_useSeq;
+        slot.lastEvalMs = static_cast<std::uint64_t>(GetTickCount64());
+        ++slot.evalCount;
+        ++g_totalEvals;
     }
 } // namespace
 
@@ -463,19 +580,36 @@ namespace GenshinFsr2Bridge
             return false;
         g_lastCaptureGeneration = cap.generation;
 
-        if (!EnsureFeatureSize(ctx, cap))
+        // One NGX feature per view. In multi-view scenes the game evaluates FSR2
+        // twice per frame (two color SRVs / two outputs); a shared feature would
+        // interleave both views' temporal histories. Normal single-view frames
+        // keep hitting the same slot for the whole stage.
+        const std::uintptr_t viewKey = reinterpret_cast<std::uintptr_t>(cap.color_srv);
+        FeatureSlot* slot = AcquireSlot(viewKey, static_cast<std::uint64_t>(State::Instance().frameCount));
+        if (slot == nullptr)
             return false;
-        EvaluateFrame(ctx, cap);
+        if (!EnsureFeatureSize(ctx, cap, *slot))
+            return false;
+        EvaluateFrame(ctx, cap, *slot);
 
         // Only skip the original draw once Evaluate succeeded at least once;
         // on the very first frame the output texture may not be valid yet.
-        return g_evalCount > 0;
+        return slot->evalCount > 0;
     }
 
     void Shutdown()
     {
         if (!g_initialized.load(std::memory_order_relaxed))
             return;
+        for (auto& s : g_slots)
+        {
+            if (s.handle != nullptr)
+            {
+                NVSDK_NGX_D3D11_ReleaseFeature(s.handle);
+                s.handle = nullptr;
+            }
+            s.key = 0;
+        }
         GenshinTransparentJitter::Shutdown();
         Dx11Fsr2Capture::Uninstall();
         GenshinFsr2Decode::Shutdown();

@@ -2,8 +2,8 @@
 
 [中文](#中文) · [English](#english)
 
-构建版本 Build: `20261217_1840` · 签名 Signature: `CN=zenless00` (Authenticode → Valid)
-主 DLL: `dbghelp.dll` (28,587,488 bytes, MD5 `A9B6731E2B1EA8DD3CFA9194B3416AA3`)
+构建版本 Build: `20261218_1624` · 签名 Signature: `CN=zenless00` (Authenticode → Valid)
+主 DLL: `dbghelp.dll` (28,589,024 bytes, MD5 `0D921F34167F22E30EE05A116196A682`)
 
 ---
 
@@ -33,12 +33,18 @@
 
 - 超分：FSR4；帧生成：FSR-FG 或 XeFG（二选一）；`GenshinFlipMeterMode = 2` (Adaptive)
 - `GenshinFgDiag = false`、`GenshinOsdDiag = false`：关闭诊断日志，避免周期性顿挫
-- `DisableFlipMetering = auto`：是否在游戏内勾选 "Disable HW Flip Metering" 由你决定。
+- `DisableFlipMetering = true`（随包 ini，用户实测选择；游戏内菜单可切）：是否勾选 "Disable HW Flip Metering" 由你决定。
   不勾选时插帧真正参与 scanout（延迟略高、观感有极轻微拖影）；勾选后观感更干净但插帧可见收益下降。
+- `GenshinFsr2Bridge = true`、`GenshinTransparentJitter = true`、`GenshinUseCbJitter = true`、`GenshinKeepFeatureOnResize = true`
+- `DisableReactiveMask = false`（FSR4 使用游戏 R8 透明度/合成遮罩，`DlssReactiveMaskBias = 0` 直通）；
+  `[FSR] AccAddPerFrame = auto`(0.333)、`MinDisOccAcc = auto`(0.0)
 - `FramerateLimit = 240`
 
 ### 主要改动
 
+- **原神 FSR2 桥接多视角修复**：按 color SRV 为每个并发 view 分配独立 NGX feature（4 槽）并各自维护历史，
+  修复任务分屏/多视角场景两个 view 历史交错导致的大面积蓝色波纹；UI/场景切换复用最近槽位（保留 handle、
+  `Reset=1` 清历史），避免 `ReleaseFeature` 约 500 ms 同步卡顿，打开/关闭角色界面、地图不再顿一下。
 - **HW Flip Meter 喂帧**：在真实输出交换链上创建 meter，为每个 flip 构造 `presentId` / `targetQpc` /
   `framesLeft` 等 pacing 信息，让驱动正确 hold 生成帧与游戏帧；修复场景切换时的约 195 ms 超时卡顿。
 - **高精度等待**：`WaitUntilQpc()` 用 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 替代 `Sleep()`，把 pre-wait
@@ -127,13 +133,20 @@ on the game's D3D11on12 path, and makes **AMD Anti-Lag 2** work together with th
 
 - Upscaler: FSR4; Frame generation: FSR-FG or XeFG (pick one); `GenshinFlipMeterMode = 2` (Adaptive)
 - `GenshinFgDiag = false`, `GenshinOsdDiag = false`: diagnostics off to avoid periodic stutter
-- `DisableFlipMetering = auto`: whether to tick "Disable HW Flip Metering" in-game is up to you.
-  Unticked makes generated frames truly reach scanout (slightly higher latency, minor ghosting);
-  ticked looks cleaner but reduces the visible benefit of frame generation.
+- `DisableFlipMetering = true` (bundled ini, user-tested; switchable in the in-game menu): whether to tick
+  "Disable HW Flip Metering" is up to you. Unticked makes generated frames truly reach scanout (slightly
+  higher latency, minor ghosting); ticked looks cleaner but reduces the visible benefit of frame generation.
+- `GenshinFsr2Bridge = true`, `GenshinTransparentJitter = true`, `GenshinUseCbJitter = true`, `GenshinKeepFeatureOnResize = true`
+- `DisableReactiveMask = false` (FSR4 consumes the game's R8 transparency/composition mask, passed straight
+  through with `DlssReactiveMaskBias = 0`); `[FSR] AccAddPerFrame = auto` (0.333), `MinDisOccAcc = auto` (0.0)
 - `FramerateLimit = 240`
 
 ### Key changes
 
+- **Genshin FSR2 bridge multi-view fix**: one independent NGX feature per concurrently active view
+  (keyed by color SRV, 4 slots) with its own temporal history, fixing the large blue ghosting in split-screen /
+  multi-camera scenes; UI/scene switches reuse the most recent slot (handle kept, `Reset=1`), removing the
+  ~500 ms `ReleaseFeature` hitch when opening/closing the character screen or map.
 - **HW Flip Meter feeding**: creates a meter on the real output swapchain and builds `presentId` / `targetQpc` /
   `framesLeft` pacing info per flip, fixing the ~195 ms driver timeout stall on scene changes.
 - **High-resolution wait**: `WaitUntilQpc()` uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` instead of `Sleep()`,

@@ -31,6 +31,17 @@ HW Flip Meter（Driver Frame Pacing）协同工作所需的修改与修复。
      `MsUntilDisplayed`、`MsAllInputToPhotonLatency` 等指标。
    - 需要 PresentMon 2.6.1（从官方 Release 下载 `PresentMon-2.6.1-x64.exe` 放到 `tools/`）。
 
+4. **原神 FSR2 桥接（`OptiScaler/genshin/GenshinFsr2Bridge.cpp`）**
+   - 接管游戏内部 FSR2 pass 的输出并交给 OptiScaler 的 FSR4（DX11on12）与 FSR-FG；运动矢量按
+     R10G10B10A2 平方编码解码，jitter 默认读取 `cb0[112]/[113]`（`GenshinUseCbJitter`）。
+   - **多视角独立历史**：分屏/多相机场景每帧对 FSR2 评估 2 次（两套 color SRV/输出 RTV）。
+     按 `color_srv` 为每个并发 view 分配独立 NGX feature（`FeatureSlot g_slots[4]`），修复共用一个
+     feature 导致两视角历史交错的大面积蓝色涂抹。
+   - **顺序切换复用槽位**：以 `State::frameCount` 判定同帧并发；UI/地图/场景切换（跨帧换新
+     color SRV）复用最近使用槽、保留 NGX handle 并 `Reset=1` 清历史，避免 `ReleaseFeature`
+     约 500 ms 的同步停顿。
+   - 诊断开关 `GenshinForceReset`、`GenshinJitterProbe` 仅用于排查，正常游玩保持默认关闭/0。
+
 详细配置项见 `OptiScaler.ini` 中 `Genshin*` 段落及 `Config.md`；本分支默认推荐配置见
 最新部署包内的 `README.txt`。
 
@@ -76,6 +87,8 @@ python build_sign_deploy.py --deploy
 - 不勾选 "Disable HW Flip Metering" 时，驱动 hold 与游戏帧到达抖动相位差仍会带来少量
   2–3 ms 短间隔（观感上拖影略重于勾选模式）；勾选后驱动不 hold、观感更干净，但插帧的
   可见收益会下降。
+- 运行中在菜单把上采样器热切到 XeSS 可能崩溃（本配置为 `ffx_12` + FSR-FG）；更改上采样器
+  建议修改 ini 后重启游戏。
 
 ## 许可
 
