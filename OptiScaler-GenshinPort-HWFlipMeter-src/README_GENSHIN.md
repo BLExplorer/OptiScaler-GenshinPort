@@ -45,6 +45,17 @@ HW Flip Meter（Driver Frame Pacing）协同工作所需的修改与修复。
 详细配置项见 `OptiScaler.ini` 中 `Genshin*` 段落及 `Config.md`；本分支默认推荐配置见
 最新部署包内的 `README.txt`。
 
+## 发布包 v1.2（2026-12-20）
+
+- 主 DLL 仍为 `20261218_1624` 构建；`OptiScaler.ini` 更新为 12-20 实测配置。
+- 新增 `OptiScaler/plugins/MFGUnlocker.asi`（[dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker)
+  v1.7.3，`CN=zenless00` 签名）与 `libxess_fg.dll` / `libxell.dll`：`LoadAsiPlugins = true`，
+  `[FrameGen] FGOutput = XeFG`，`[XeFG] InterpolationCount = 2`（3X）。原神无 DLSSG/streamline，
+  插件只能通过 OptiScaler 的 XeFG 输出提供多帧生成（XeMFG）。
+- `[OptiFG] ResourceFlip = true`（菜单 `Flip (Unity)`）：翻正喂给 FG 的 Depth/Velocity（Unity 朝向）。
+- `[FrameGen] DisableFlipMetering = auto`：驱动按 FSR/XeFG 请求接管 HW Flip Metering。
+- 变更记录见 `docs/CHANGE_v1.2.md`。
+
 ## 目录结构
 
 ```
@@ -87,8 +98,11 @@ python build_sign_deploy.py --deploy
 - 不勾选 "Disable HW Flip Metering" 时，驱动 hold 与游戏帧到达抖动相位差仍会带来少量
   2–3 ms 短间隔（观感上拖影略重于勾选模式）；勾选后驱动不 hold、观感更干净，但插帧的
   可见收益会下降。
-- 运行中在菜单把上采样器热切到 XeSS 可能崩溃（本配置为 `ffx_12` + FSR-FG）；更改上采样器
+- 运行中在菜单把上采样器热切到 XeSS 可能崩溃（本配置为 `ffx_12` + 帧生成）；更改上采样器
   建议修改 ini 后重启游戏。
+- 原神非 DLSS 游戏且无 `streamline`，MFG Unlocker 的 DLSSG 预设/DLSS 5 功能不适用，仅使用其 XeMFG 路线。
+- v1.2 的发布包不附带 `libxess.dll` / `libxess_dx11.dll`（XeSS 超分运行时），仅附带 XeFG 所需的
+  `libxess_fg.dll` 与 `libxell.dll`。
 
 ## 许可
 

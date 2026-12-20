@@ -2,8 +2,10 @@
 
 [中文](#中文) · [English](#english)
 
-构建版本 Build: `20261218_1624` · 签名 Signature: `CN=zenless00` (Authenticode → Valid)
+发布版本 Release: **`v1.2`** (2026-12-20) · 主 DLL 构建 Build: `20261218_1624` · 签名 Signature: `CN=zenless00` (Authenticode → Valid)
 主 DLL: `dbghelp.dll` (28,589,024 bytes, MD5 `0D921F34167F22E30EE05A116196A682`)
+发布包: `releases/OptiScaler_GenshinFG_v1.2.zip` (81,792,616 bytes, SHA256 `3c871afbbf9470df94c20af53ff74700cd7156d45b5216122ced03c305000611`)
+变更说明: `docs/CHANGE_v1.2.md`（历史版本见 `docs/`）
 
 ---
 
@@ -31,17 +33,26 @@
 
 ### 推荐配置（随包 `OptiScaler.ini`）
 
-- 超分：FSR4；帧生成：FSR-FG 或 XeFG（二选一）；`GenshinFlipMeterMode = 2` (Adaptive)
+- 超分：FSR4（`Dx11Upscaler = ffx_12`）；帧生成：**XeFG**（`FGOutput = XeFG`，默认 3X = 1 游戏帧 + 2 生成帧，
+  范围 2X~6X，菜单 XeFG Settings 可调）；`GenshinFlipMeterMode = 2` (Adaptive)
+- **MFG Unlocker v1.7.3 插件**：`OptiScaler/plugins/MFGUnlocker.asi`（`CN=zenless00` 已签名），
+  `[Plugins] LoadAsiPlugins = true`。原神无 DLSSG/streamline，插件仅走 OptiScaler 的 XeFG 输出（XeMFG）；
+  随包附带 `libxess_fg.dll` 与 `libxell.dll`。
+- `[OptiFG] ResourceFlip = true`（Flip (Unity)）：把喂给 FG 的深度/运动矢量上下翻正，改善运动拖影；
+  原神被改动后引擎检测识别不到 Unity，需手动开启。
+- `DisableFlipMetering = auto`（允许驱动按 FSR/XeFG 请求接管 HW Flip Metering；想回到驱动不 hold 可改 `true` 重启）。
 - `GenshinFgDiag = false`、`GenshinOsdDiag = false`：关闭诊断日志，避免周期性顿挫
-- `DisableFlipMetering = true`（随包 ini，用户实测选择；游戏内菜单可切）：是否勾选 "Disable HW Flip Metering" 由你决定。
-  不勾选时插帧真正参与 scanout（延迟略高、观感有极轻微拖影）；勾选后观感更干净但插帧可见收益下降。
 - `GenshinFsr2Bridge = true`、`GenshinTransparentJitter = true`、`GenshinUseCbJitter = true`、`GenshinKeepFeatureOnResize = true`
 - `DisableReactiveMask = false`（FSR4 使用游戏 R8 透明度/合成遮罩，`DlssReactiveMaskBias = 0` 直通）；
   `[FSR] AccAddPerFrame = auto`(0.333)、`MinDisOccAcc = auto`(0.0)
-- `FramerateLimit = 240`
+- `FramerateLimit = 240`（输出上限；6X 时游戏逻辑帧约 40，嫌闷就降倍率）
 
 ### 主要改动
 
+- **v1.2：XeFG 帧生成 + MFG Unlocker 插件**：`FGOutput = XeFG` + `LoadAsiPlugins = true` +
+  签名后的 `MFGUnlocker.asi` v1.7.3，多帧生成走 XeMFG（默认 3X，最高 6X，支持 Dynamic MFG）。
+- **v1.2：Flip (Unity) / ResourceFlip**：翻正喂给 FG 的 Depth 与 Velocity（V 取反），修复 Unity 朝向
+  不一致导致的运动重投影错位与鬼影；同时 `DisableFlipMetering = auto` 让驱动接管 flip metering。
 - **原神 FSR2 桥接多视角修复**：按 color SRV 为每个并发 view 分配独立 NGX feature（4 槽）并各自维护历史，
   修复任务分屏/多视角场景两个 view 历史交错导致的大面积蓝色波纹；UI/场景切换复用最近槽位（保留 handle、
   `Reset=1` 清历史），避免 `ReleaseFeature` 约 500 ms 同步卡顿，打开/关闭角色界面、地图不再顿一下。
@@ -76,6 +87,7 @@
 - [GPUOpen-LibrariesAndSDKs/AntiLag2-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK) — Anti-Lag 2 驱动扩展
 - [intel/xess](https://github.com/intel/xess) — XeSS 与 XeSS-FG
 - [Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3) — `dlssg_to_fsr3_amd_is_better.dll`
+- [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) — MFG Unlocker v1.7.3 plugin (XeMFG)
 
 **低延迟与代理 / Low latency & proxy**
 - [optiscaler/fakenvapi](https://github.com/optiscaler/fakenvapi) ·
@@ -131,18 +143,28 @@ on the game's D3D11on12 path, and makes **AMD Anti-Lag 2** work together with th
 
 ### Recommended settings (bundled `OptiScaler.ini`)
 
-- Upscaler: FSR4; Frame generation: FSR-FG or XeFG (pick one); `GenshinFlipMeterMode = 2` (Adaptive)
+- Upscaler: FSR4 (`Dx11Upscaler = ffx_12`); Frame generation: **XeFG** (`FGOutput = XeFG`, 3X by default =
+  1 game frame + 2 generated, 2X–6X via the XeFG Settings menu); `GenshinFlipMeterMode = 2` (Adaptive)
+- **MFG Unlocker v1.7.3 plugin**: `OptiScaler/plugins/MFGUnlocker.asi` (signed with `CN=zenless00`),
+  `[Plugins] LoadAsiPlugins = true`. Genshin has no DLSSG/streamline, so the plugin uses OptiScaler's XeFG
+  output (XeMFG); `libxess_fg.dll` and `libxell.dll` are bundled.
+- `[OptiFG] ResourceFlip = true` (Flip (Unity)): flips depth/velocity fed to FG to match Unity's orientation,
+  improving motion reprojection; manual enable because OptiScaler no longer detects the modded game as Unity.
+- `DisableFlipMetering = auto` (lets the driver apply HW flip metering as requested by FSR/XeFG; set `true`
+  and restart to return to driver-not-holding behaviour).
 - `GenshinFgDiag = false`, `GenshinOsdDiag = false`: diagnostics off to avoid periodic stutter
-- `DisableFlipMetering = true` (bundled ini, user-tested; switchable in the in-game menu): whether to tick
-  "Disable HW Flip Metering" is up to you. Unticked makes generated frames truly reach scanout (slightly
-  higher latency, minor ghosting); ticked looks cleaner but reduces the visible benefit of frame generation.
 - `GenshinFsr2Bridge = true`, `GenshinTransparentJitter = true`, `GenshinUseCbJitter = true`, `GenshinKeepFeatureOnResize = true`
 - `DisableReactiveMask = false` (FSR4 consumes the game's R8 transparency/composition mask, passed straight
   through with `DlssReactiveMaskBias = 0`); `[FSR] AccAddPerFrame = auto` (0.333), `MinDisOccAcc = auto` (0.0)
-- `FramerateLimit = 240`
+- `FramerateLimit = 240` (output cap; at 6X the game logic runs at ~40 fps — lower the multiplier if it feels sluggish)
 
 ### Key changes
 
+- **v1.2: XeFG frame generation + MFG Unlocker plugin**: `FGOutput = XeFG`, `LoadAsiPlugins = true` and the
+  signed `MFGUnlocker.asi` v1.7.3; multi-frame generation uses XeMFG (3X default, up to 6X, Dynamic MFG).
+- **v1.2: Flip (Unity) / ResourceFlip**: flips Depth and Velocity fed to FG (negating V) to match Unity's
+  orientation, fixing motion reprojection mismatch and ghosting; `DisableFlipMetering = auto` lets the driver
+  manage flip metering.
 - **Genshin FSR2 bridge multi-view fix**: one independent NGX feature per concurrently active view
   (keyed by color SRV, 4 slots) with its own temporal history, fixing the large blue ghosting in split-screen /
   multi-camera scenes; UI/scene switches reuse the most recent slot (handle kept, `Reset=1`), removing the
@@ -179,6 +201,7 @@ This project stands on the shoulders of the following open-source work. Thanks t
 - [GPUOpen-LibrariesAndSDKs/AntiLag2-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/AntiLag2-SDK) — Anti-Lag 2 driver extension
 - [intel/xess](https://github.com/intel/xess) — XeSS and XeSS-FG
 - [Nukem9/dlssg-to-fsr3](https://github.com/Nukem9/dlssg-to-fsr3) — `dlssg_to_fsr3_amd_is_better.dll`
+- [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) — MFG Unlocker v1.7.3 plugin (XeMFG)
 
 **Low latency & proxy**
 - [optiscaler/fakenvapi](https://github.com/optiscaler/fakenvapi) ·
