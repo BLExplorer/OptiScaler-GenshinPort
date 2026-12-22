@@ -55,6 +55,14 @@ void DLSSFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
 
     InParameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, featureFlags);
 
+    // Streamline's allocator callbacks die with its sl.common, DLSS calls them on unload, it can outlive sl.common
+    for (auto name : { NVSDK_NGX_Parameter_ResourceAllocCallback, NVSDK_NGX_Parameter_BufferAllocCallback,
+                       NVSDK_NGX_Parameter_Tex2DAllocCallback, NVSDK_NGX_Parameter_ResourceReleaseCallback })
+        InParameters->Set(name, (void*) nullptr);
+
+    // Otherwise NGX keeps the memory of released features, it piles up with every recreation (preset apply)
+    InParameters->Set(NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+
     // Resolution -----------------------------
     if (Config::Instance()->OutputScalingEnabled.value_or_default() && (LowResMV() || RenderWidth() == DisplayWidth()))
     {
@@ -82,19 +90,12 @@ void DLSSFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
         _targetHeight = DisplayHeight();
     }
 
-    if (Config::Instance()->ExtendedLimits.value_or_default() && RenderWidth() > DisplayWidth())
+    if (RenderWidth() > DisplayWidth() || RenderHeight() > DisplayHeight())
     {
-        LOG_DEBUG("Extended limits is active and render size is bigger than display size");
+        LOG_DEBUG("Render size is bigger than display size");
 
-        _targetWidth = RenderWidth();
-        _targetHeight = RenderHeight();
-
-        // enable output scaling to restore image
-        if (LowResMV())
-        {
-            Config::Instance()->OutputScalingMultiplier.set_volatile_value(1.0f);
-            Config::Instance()->OutputScalingEnabled.set_volatile_value(true);
-        }
+        _targetWidth = std::max(TargetWidth(), RenderWidth());
+        _targetHeight = std::max(TargetHeight(), RenderHeight());
     }
 
     InParameters->Set(NVSDK_NGX_Parameter_Width, RenderWidth());

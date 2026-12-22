@@ -45,6 +45,27 @@ HW Flip Meter（Driver Frame Pacing）协同工作所需的修改与修复。
 详细配置项见 `OptiScaler.ini` 中 `Genshin*` 段落及 `Config.md`；本分支默认推荐配置见
 最新部署包内的 `README.txt`。
 
+## 发布包 v1.3（2026-12-22）
+
+- 主 DLL 更新为 `20261222_1116` 构建（源码 `567dc71` 位于上游 nightly 合并 `8451002` 之上）：
+  `OptiScaler.dll` 30,433,248 B，MD5 `b088f0f04dac050cadc7526d4aee5262`，SHA256
+  `7f666a5edfa96763f4847db2f365a91015142aba9a998f5479eba58df58cb3dd`，`CN=zenless00` 签名 Valid。
+- 合并上游 OptiScaler nightly 20261221（提交 `08d1e649`，自 11-27 基线共 101 个提交），
+  保留全部原神定制并解决 State.h / vcxproj / Amdxc64_Hooks / FfxApi / wrapped_swapchain 冲突；
+  适配 `LowLatencyMode::LatencyFlex` 拆分（`LatencyFlex1` / `LatencyFlex2`）。
+- 修复打开/关闭背包、角色界面、退出地图等 UI 切换后「卡几帧再恢复」：`IFGFeature_Dx12::NewFrame()`
+  恢复时不再让 `UpdateTarget()` 压住 FSRFG 生成 10 个帧计数；`FGOutput=FSRFG` 在恢复帧直接
+  `_targetFrame = 0`。
+- 打包方式改为完整部署包：
+  根目录 `OptiScaler.dll` 由 bat 改名为 `dbghelp.dll`，内含完整 DX11/12 运行库、`Licenses\`、`docs\`、
+  插件 `GenshinTweaks.asi` 与 `MFGUnlocker.asi`（均签名）、N 卡 DLSS 运行时 `nvngx_dlss.dll`。
+- 安装 bat 新增显卡选择：`1` = AMD/Intel（A/I 卡，`Dx11Upscaler = ffx_12`，FSR4）、
+  `2` = NVIDIA（N 卡，`Dx11Upscaler = dlss`，DLSS）。两套预设除该项外配置一致（`FGOutput = FSRFG`、
+  `[FSRFG] DisableFlipMetering = true`、`ResourceFlip = true`、`DisableReactiveMask = false` 等）。
+  安装脚本与预设也保存在仓库 `packaging/`。
+- 主包为控制在 GitHub 100 MiB 单文件限制以内不含 3 个 Vulkan 库（`amd_fidelityfx_*_vk.dll`）。
+- 变更记录见 `docs/CHANGE_v1.3.md`。
+
 ## 发布包 v1.2（2026-12-20）
 
 - 主 DLL 仍为 `20261218_1624` 构建；`OptiScaler.ini` 更新为 12-20 实测配置。
@@ -64,6 +85,7 @@ OptiScaler.sln         解决方案
 OptiScaler.ini         默认配置模板
 tools/measure/         PresentMon 采集与汇总脚本
 build_sign_deploy.py   本机构建 → 签名 → 可选部署到游戏目录
+packaging/             安装 bat 与 A/I、N 卡两套 ini 预设（打包时复制进发布包）
 docs/                  版本变更与排查记录
 ```
 
@@ -102,7 +124,9 @@ python build_sign_deploy.py --deploy
   建议修改 ini 后重启游戏。
 - 原神非 DLSS 游戏且无 `streamline`，MFG Unlocker 的 DLSSG 预设/DLSS 5 功能不适用，仅使用其 XeMFG 路线。
 - v1.2 的发布包不附带 `libxess.dll` / `libxess_dx11.dll`（XeSS 超分运行时），仅附带 XeFG 所需的
-  `libxess_fg.dll` 与 `libxell.dll`。
+  `libxess_fg.dll` 与 `libxell.dll`；v1.3 完整部署包已附带上述 XeSS 运行时。
+- N 卡 DLSS 预设未在本机（AMD 显卡）实测，仅按参考仓库 `StillMi/OptiScaler-Genshin-DLSS` 配置；
+  如异常可在游戏目录改回 A/I 预设（`Dx11Upscaler = ffx_12`）。
 
 ## 许可
 

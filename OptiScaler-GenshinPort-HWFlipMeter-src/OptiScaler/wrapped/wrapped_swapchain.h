@@ -25,6 +25,11 @@ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChai
     // keeps the pointer it has.
     static IDXGISwapChain* RealOf(IUnknown* proxy);
 
+    HWND Handle() const { return _handle; }
+
+    // Queue the real swapchain was created with or rebound to by ResizeBuffers1
+    IUnknown* PresentQueue() const { return _device; }
+
     // implement IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
     ULONG STDMETHODCALLTYPE AddRef() override;

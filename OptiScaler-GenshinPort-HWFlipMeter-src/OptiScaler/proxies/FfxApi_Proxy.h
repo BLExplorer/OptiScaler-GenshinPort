@@ -1595,6 +1595,8 @@ class FfxApiProxy
     static ffxReturnCode_t D3D12_QueryFgVersions(void* device, std::vector<uint64_t>& ids,
                                                  std::vector<const char*>& names, FfxModule* custom = nullptr)
     {
+        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+
         auto query = [custom](ffxQueryDescHeader* header)
         { return custom != nullptr ? custom->Query(nullptr, header) : D3D12_Query(nullptr, header); };
 
@@ -1905,8 +1907,14 @@ class FfxApiProxy
 
     static bool InitFfxVk_FG(HMODULE module = nullptr)
     {
-        return InitFfxVkModule(fg_vk, fg_vk_hooked, module, { L"amd_fidelityfx_framegeneration_vk.dll" },
-                               Config::Instance()->FfxVkFGPath.value_or(L""));
+        if (!InitFfxVkModule(fg_vk, fg_vk_hooked, module, { L"amd_fidelityfx_framegeneration_vk.dll" },
+                             Config::Instance()->FfxVkFGPath.value_or(L"")))
+        {
+            return false;
+        }
+
+        FSR4DriverProviderVk::HookSdkFg(fg_vk);
+        return true;
     }
 
     static feature_version VersionVk()
@@ -2235,6 +2243,8 @@ class FfxApiProxy
     static ffxReturnCode_t VULKAN_QueryFgVersions(void* device, std::vector<uint64_t>& ids,
                                                   std::vector<const char*>& names, FfxModule* custom = nullptr)
     {
+        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+
         auto query = [custom](ffxQueryDescHeader* header)
         { return custom != nullptr ? custom->Query(nullptr, header) : VULKAN_QuerySdk(nullptr, header); };
 

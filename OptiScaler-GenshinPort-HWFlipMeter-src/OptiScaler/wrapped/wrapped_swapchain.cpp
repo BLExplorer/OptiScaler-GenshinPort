@@ -68,6 +68,7 @@ void WrappedIDXGISwapChain4::UnregisterProxy(IUnknown* proxy)
 
 #include <low_latency/input/input_antilag2.h>
 #include <low_latency/low_latency_tech/ll_antilag2.h>
+#include <low_latency/low_latency_tech/lfx2_device.h>
 
 #ifdef DXGI_DEBUG_ENABLED
 #include <magic_enum.hpp>
@@ -233,7 +234,7 @@ static bool IsGameOutput(IDXGISwapChain* swapchain, HWND hwnd)
            (State::Instance().currentFGSwapchain != nullptr && !FGHooks::IsOtherWindowThanFG(hwnd));
 }
 
-// Menu draws on the last presenting window, other windows' swapchains must not tear it down.
+// Menu draws on one window, other windows' swapchains must not tear it down.
 // Without the overlay menu the cleanup only stops FG, which the game's swapchain still needs
 static bool HasMenu(IDXGISwapChain* swapchain, HWND hwnd)
 {
@@ -559,41 +560,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
 
     // Fallback when FGPresent is not hooked for V-sync
-    if (willPresent && Config::Instance()->ForceVsync.has_value())
-    {
-        LOG_DEBUG("ForceVsync: {}, VsyncInterval: {}, SCAllowTearing: {}, realExclusiveFullscreen: {}",
-                  Config::Instance()->ForceVsync.value(), Config::Instance()->VsyncInterval.value_or_default(),
-                  State::Instance().SCAllowTearing, State::Instance().realExclusiveFullscreen);
-
-        if (!Config::Instance()->ForceVsync.value())
-        {
-            SyncInterval = 0;
-
-            // This swapchain's flags, the global ones can belong to a released or another swapchain
-            DXGI_SWAP_CHAIN_DESC scDesc {};
-            bool allowTearing = pSwapChain->GetDesc(&scDesc) == S_OK &&
-                                (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0 && scDesc.Windowed;
-
-            if (allowTearing)
-            {
-                LOG_DEBUG("Adding DXGI_PRESENT_ALLOW_TEARING");
-                Flags |= DXGI_PRESENT_ALLOW_TEARING;
-            }
-        }
-        else
-        {
-            // Remove allow tearing
-            SyncInterval = Config::Instance()->VsyncInterval.value_or_default();
-
-            if (SyncInterval < 1)
-                SyncInterval = 1;
-
-            LOG_DEBUG("Removing DXGI_PRESENT_ALLOW_TEARING");
-            Flags &= ~DXGI_PRESENT_ALLOW_TEARING;
-        }
-
-        LOG_DEBUG("Final SyncInterval: {}", SyncInterval);
-    }
+    if (willPresent)
+        FGHooks::ApplyForcedVsync(pSwapChain, SyncInterval, Flags);
 
     ID3D12CommandQueue* fgPresentQueue = nullptr;
     uint32_t fgFrameMultiplier = 1;
@@ -632,7 +600,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         }
 
         if (isCurrent)
+        {
             State::Instance().frameCount++;
+            Lfx2Device::swapchain_present();
+        }
     }
 
     LOG_DEBUG("Calling original present");
@@ -964,26 +935,6 @@ ULONG STDMETHODCALLTYPE WrappedIDXGISwapChain4::Release()
 
             auto refCount = _owner->Release();
 
-            // Disabled for now, cause issues with some games
-            /*
-            IDXGISwapChain* skSC = nullptr;
-            if (_real->QueryInterface(IID_IUnwrappedDXGISwapChain, (void**) &skSC) == S_OK && skSC != nullptr)
-            {
-                skSC->Release();
-                LOG_DEBUG("Found SK swapchain, skip releasing of main swapchain");
-            }
-            else
-            {
-                // Release real swapchain, otherwise it can cause issues when re-creating swapchain with same handle
-                while (refCount > 0)
-                {
-                    LOG_DEBUG("Waiting for real swapchain to be released, refCount: {}", refCount);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    refCount = _real->Release();
-                }
-            }
-            */
-
             LOG_DEBUG("Owner released, refCount: {}", refCount);
         }
 
@@ -1185,57 +1136,6 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
     LOG_DEBUG("BufferCount: {0}, Width: {1}, Height: {2}, NewFormat: {3}, SwapChainFlags: {4:X}", BufferCount, Width,
               Height, (UINT) NewFormat, SwapChainFlags);
 
-    // Release swapchain backbuffers to prevent errors when resizing
-    /*
-
-    const bool outputRequiresRelease =
-        State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG;
-
-    if (outputRequiresRelease && State::Instance().currentFG != nullptr)
-    {
-        IDXGISwapChain* skSC = nullptr;
-        if (_real->QueryInterface(IID_IUnwrappedDXGISwapChain, (void**) &skSC) == S_OK && skSC != nullptr)
-        {
-            skSC->Release();
-            LOG_DEBUG("Found SK swapchain, skip releasing backbuffers of main swapchain");
-        }
-        else
-        {
-            LOG_DEBUG("Releasing backbuffers, count: {}", desc.BufferCount);
-
-            for (UINT i = 0; i < desc.BufferCount; i++)
-            {
-                ID3D12Resource* backBuffer = nullptr;
-                auto bbResult = _real->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
-
-                if (bbResult == S_OK)
-                {
-                    backBuffer->AddRef();
-
-                    auto refCount = backBuffer->Release();
-                    refCount = backBuffer->Release();
-                    LOG_DEBUG("Current backbuffer {}, RefCount {}", i, refCount);
-
-                    while (refCount > 1 && refCount < 4294967200ul)
-                    {
-                        refCount = backBuffer->Release();
-                        LOG_DEBUG("Releasing backbuffer {}, RefCount {}", i, refCount);
-                    }
-
-                    LOG_DEBUG("Backbuffer {}, RefCount {}", i, refCount);
-                }
-                else
-                {
-                    LOG_DEBUG("GetBuffer failed for index {}: {:X}", i, (UINT) bbResult);
-                    break;
-                }
-            }
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    */
-
 #ifdef DXGI_DEBUG_ENABLED
     ReportDXGILiveObjects();
 
@@ -1264,6 +1164,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount
     if (SUCCEEDED(result) && IsCurrentSwapchain(this) &&
         _real->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
         LOG_WARN("Can't get swapchain desc!");
+
+    if (SUCCEEDED(result) && IsCurrentSwapchain(this))
+        Lfx2Device::swapchain_changed();
 
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);
@@ -1577,40 +1480,6 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
                 result = _real3->ResizeBuffers(BufferCount, Width, Height, Format, SwapChainFlags);
             }
         }
-        /*
-        else
-        {
-            LOG_DEBUG("Releasing backbuffers, count: {}", desc.BufferCount);
-
-            for (UINT i = 0; i < desc.BufferCount; i++)
-            {
-                ID3D12Resource* backBuffer = nullptr;
-                auto bbResult = _real->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
-
-                if (bbResult == S_OK)
-                {
-                    backBuffer->AddRef();
-
-                    auto refCount = backBuffer->Release();
-                    refCount = backBuffer->Release();
-                    LOG_DEBUG("Current backbuffer {}, RefCount {}", i, refCount);
-
-                    while (refCount > 1 && refCount < 4294967200ul)
-                    {
-                        refCount = backBuffer->Release();
-                        LOG_DEBUG("Releasing backbuffer {}, RefCount {}", i, refCount);
-                    }
-
-                    LOG_DEBUG("Backbuffer {}, RefCount {}", i, refCount);
-                }
-                else
-                {
-                    LOG_DEBUG("GetBuffer failed for index {}: {:X}", i, (UINT) bbResult);
-                    break;
-                }
-            }
-        }
-        */
 
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -1660,6 +1529,9 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers1(UINT BufferCoun
     if (SUCCEEDED(result) && IsCurrentSwapchain(this) &&
         _real->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
         LOG_WARN("Can't get swapchain desc!");
+
+    if (SUCCEEDED(result) && IsCurrentSwapchain(this))
+        Lfx2Device::swapchain_changed();
 
     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
         Util::GetDeviceRemovedReason(State::Instance().currentD3D12Device);

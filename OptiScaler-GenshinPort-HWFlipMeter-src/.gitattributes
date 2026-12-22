@@ -1,3 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 *.sh eol=lf
+# Windows installer scripts / ini presets: keep original CRLF (bat is GBK)
+packaging/*.bat -text
+packaging/presets/*.ini -text

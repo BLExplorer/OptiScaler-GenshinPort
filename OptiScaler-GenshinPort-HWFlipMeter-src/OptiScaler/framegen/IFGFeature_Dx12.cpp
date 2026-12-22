@@ -8,37 +8,6 @@
 
 #include <magic_enum.hpp>
 
-bool IFGFeature_Dx12::GetResourceCopy(FG_ResourceType type, D3D12_RESOURCE_STATES bufferState, ID3D12Resource* output)
-{
-    if (!InitCopyCmdList())
-        return false;
-
-    auto resource = GetResource(type);
-
-    if (!resource || (resource->copy == nullptr && resource->validity == FG_ResourceValidity::ValidNow))
-    {
-        LOG_WARN("No resource copy of type {} to use", magic_enum::enum_name(type));
-        return false;
-    }
-
-    auto fIndex = GetIndex();
-
-    if (!_uiCommandListResetted[fIndex])
-    {
-        auto result = _copyCommandAllocator[fIndex]->Reset();
-        if (result != S_OK)
-            return false;
-
-        result = _copyCommandList[fIndex]->Reset(_copyCommandAllocator[fIndex], nullptr);
-        if (result != S_OK)
-            return false;
-    }
-
-    _copyCommandList[fIndex]->CopyResource(output, resource->GetResource());
-
-    return true;
-}
-
 ID3D12CommandQueue* IFGFeature_Dx12::GetCommandQueue() { return _gameCommandQueue; }
 
 bool IFGFeature_Dx12::HasResource(FG_ResourceType type, int index)
@@ -321,7 +290,17 @@ void IFGFeature_Dx12::NewFrame()
     if (_waitingNewFrameData)
     {
         LOG_DEBUG("Re-activating FG");
-        UpdateTarget();
+
+        // Genshin port: don't hold generation back for 10 frames after a resume. With the FSRFG output the
+        // FFX swapchain is enabled right here (D3D12_Configure true) but gets no dispatched frame while
+        // IsPaused() is true, and the game's frames run at ~20 ms instead of ~8.3 ms for the first 5-6
+        // frames after every menu/map transition. The upscaler feature is already running this frame and
+        // its inputs are tagged below, so let generation start from this frame on.
+        if (State::Instance().activeFgOutput == FGOutput::FSRFG)
+            _targetFrame = 0;
+        else
+            UpdateTarget();
+
         Activate();
         _waitingNewFrameData = false;
     }
@@ -368,6 +347,17 @@ void IFGFeature_Dx12::ReleaseResourceCopies()
     _hudlessFlip.reset();
 
     Hudfix_Dx12::ReleaseBuffers();
+}
+
+void IFGFeature_Dx12::ForgetDevice()
+{
+    for (size_t i = 0; i < BUFFER_COUNT; i++)
+    {
+        std::unique_lock<std::shared_mutex> lock(_resourceMutex[i]);
+        _frameResources[i].clear();
+    }
+
+    _device = nullptr;
 }
 
 bool IFGFeature_Dx12::WillFlip(const Dx12Resource* resource) const
@@ -570,60 +560,6 @@ bool IFGFeature_Dx12::CreateBufferResourceWithSize(ID3D12Device* device, ID3D12R
     return true;
 }
 
-bool IFGFeature_Dx12::InitCopyCmdList()
-{
-    if (_copyCommandList[0] != nullptr && _copyCommandAllocator[0] != nullptr)
-        return true;
-
-    if (_device == nullptr)
-        return false;
-
-    if (_copyCommandList[0] == nullptr || _copyCommandAllocator[0] == nullptr)
-        DestroyCopyCmdList();
-
-    for (size_t i = 0; i < BUFFER_COUNT; i++)
-    {
-        auto result =
-            _device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&_copyCommandAllocator[i]));
-        if (result != S_OK)
-        {
-            LOG_ERROR("_copyCommandAllocator: {:X}", (unsigned long) result);
-            return false;
-        }
-
-        _copyCommandAllocator[i]->SetName(L"_copyCommandAllocator");
-        ReplaceWithRealObject(__FUNCTION__, _copyCommandAllocator[i]);
-
-        result = _device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, _copyCommandAllocator[i], NULL,
-                                            IID_PPV_ARGS(&_copyCommandList[i]));
-        if (result != S_OK)
-        {
-            LOG_ERROR("_copyCommandAllocator: {:X}", (unsigned long) result);
-            return false;
-        }
-        _copyCommandList[i]->SetName(L"_copyCommandList");
-        ReplaceWithRealObject(__FUNCTION__, _copyCommandList[i]);
-
-        result = _copyCommandList[i]->Close();
-        if (result != S_OK)
-        {
-            LOG_ERROR("_copyCommandList->Close: {:X}", (unsigned long) result);
-            return false;
-        }
-    }
-
-    return true;
-}
-
-void IFGFeature_Dx12::DestroyCopyCmdList()
-{
-    for (size_t i = 0; i < BUFFER_COUNT; i++)
-    {
-        DeferredRelease::Release(_copyCommandAllocator[i]);
-        DeferredRelease::Release(_copyCommandList[i]);
-    }
-}
-
 bool IFGFeature_Dx12::CreateBufferResource(ID3D12Device* device, ID3D12Resource* source,
                                            D3D12_RESOURCE_STATES initialState, ID3D12Resource** target, bool UAV,
                                            bool depth, DXGI_FORMAT format)
@@ -707,6 +643,24 @@ bool IFGFeature_Dx12::CopyResource(ID3D12GraphicsCommandList* cmdList, ID3D12Res
     return result;
 }
 
+// DXGI rejects (E_INVALIDARG) a resize that adds or removes these, they stay as the swapchain was created. Only for
+// Flip Meter, the other outputs recover from a failed reuse by discarding the kept swapchain and creating a new one
+// with the game's flags.
+static UINT FlagsForSwapchainReuse(IDXGISwapChain* swapchain, UINT flags)
+{
+    if (State::Instance().activeFgOutput != FGOutput::FlipMeter)
+        return flags;
+    constexpr UINT immutable = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    DXGI_SWAP_CHAIN_DESC kept {};
+    if (swapchain == nullptr || FAILED(swapchain->GetDesc(&kept)))
+        return flags;
+    if ((flags & immutable) == (kept.Flags & immutable))
+        return flags;
+    LOG_WARN("Reusing swapchain with flags {:X}, it was created with {:X}, keeping its creation flags", flags,
+             kept.Flags);
+    return (flags & ~immutable) | (kept.Flags & immutable);
+}
+
 bool IFGFeature_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue* cmdQueue, DXGI_SWAP_CHAIN_DESC* desc,
                                       IDXGISwapChain** swapChain, bool readyToRelease)
 {
@@ -715,15 +669,17 @@ bool IFGFeature_Dx12::CreateSwapchain(IDXGIFactory* factory, ID3D12CommandQueue*
         if (Config::Instance()->FGPreserveSwapChain.value_or_default())
         {
             LOG_WARN("FG swapchain already created for the same output window!");
-            auto result = State::Instance().currentFGSwapchain->ResizeBuffers(
-                              desc->BufferCount, desc->BufferDesc.Width, desc->BufferDesc.Height,
-                              desc->BufferDesc.Format, desc->Flags) == S_OK;
+            auto result =
+                State::Instance().currentFGSwapchain->ResizeBuffers(
+                    desc->BufferCount, desc->BufferDesc.Width, desc->BufferDesc.Height, desc->BufferDesc.Format,
+                    FlagsForSwapchainReuse(State::Instance().currentFGSwapchain, desc->Flags)) == S_OK;
 
             if (!result)
                 return false;
 
             *swapChain = State::Instance().currentFGSwapchain;
             (*swapChain)->AddRef();
+            SwapchainReused();
 
             return true;
         }
@@ -754,13 +710,15 @@ bool IFGFeature_Dx12::CreateSwapchain1(IDXGIFactory* factory, ID3D12CommandQueue
         {
             LOG_WARN("FG swapchain already created for the same output window!");
             auto result = State::Instance().currentFGSwapchain->ResizeBuffers(
-                              desc->BufferCount, desc->Width, desc->Height, desc->Format, desc->Flags) == S_OK;
+                              desc->BufferCount, desc->Width, desc->Height, desc->Format,
+                              FlagsForSwapchainReuse(State::Instance().currentFGSwapchain, desc->Flags)) == S_OK;
 
             if (!result)
                 return false;
 
             *swapChain = (IDXGISwapChain1*) State::Instance().currentFGSwapchain;
             (*swapChain)->AddRef();
+            SwapchainReused();
 
             return true;
         }

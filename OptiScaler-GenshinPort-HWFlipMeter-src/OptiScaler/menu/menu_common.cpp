@@ -19,20 +19,29 @@
 #include <proxies/Streamline_Proxy.h>
 
 #include <framegen/nvngx/Nvngx_FG.h>
+#include <framegen/nvngx/NvngxReprojection_Dx12.h>
+#include <framegen/overlap/FGOverlapCore_Dx12.h>
+#include <framegen/overlap/FGOverlapPacer.h>
 #include <upscalers/nvngx/Nvngx_RR.h>
 #include <framegen/reprojection/Reprojection_Dx12.h>
+#include <low_latency/input/camera_scan.h>
+#include <low_latency/input/ue_camera.h>
+#include <shaders/reproject/CameraLatch.h>
 #include <framegen/flipmeter/FlipMeterFG_Dx12.h>
+#include <framegen/flipmeter/FlipMeterFG_Vk.h>
 #include <framegen/flipmeter/FlipMeterSwapChain.h>
 
 #include <nvapi/fakenvapi.h>
 #include <hooks/Reflex_Hooks.h>
 #include <hooks/Vulkan_Hooks.h>
+#include <hooks/ExactSwapchain_Vk.h>
 #include <hooks/LibraryLoad_Hooks.h>
 
 #include <BuildInfo.h>
 #include <version_check.h>
 
 #include <imgui/imgui_internal.h>
+#include <imgui/imgui_modern_theme.h>
 #include <imgui/ImGuiNotify.hpp>
 #include <imgui/imgui_impl_win32.h>
 #include <imgui/imgui_impl_uwp.h>
@@ -42,6 +51,7 @@
 #include <sstream>
 
 #include <array>
+#include <bit>
 #include <numeric>
 #include <chrono>
 #include <memory>
@@ -66,7 +76,9 @@ enum class UiTargetMode
     for (auto& singleChangeBackend : State::Instance().changeBackend)                                                  \
         singleChangeBackend.second = true;
 
-static float fontSize = 14.0f; // just changing this doesn't make other elements scale ideally
+static float fontSize = 14.0f;        // just changing this doesn't make other elements scale ideally
+static bool modernTheme = false;      // Theme in use, follows the config between frames
+static ImFont* classicFont = nullptr; // Default font of the other themes while the modern one is in use
 static ImVec2 overlaySize(0.0f, 0.0f);
 static ImVec2 overlayPosition(-1000.0f, -1000.0f);
 static bool _hdrTonemapApplied = false;
@@ -496,6 +508,54 @@ static std::filesystem::path OverlayFontPath(const std::string& name)
     return fontsDir / path;
 }
 
+// The menu keeps its font when others get added, the first one added would become the default
+static void EnsureDefaultFont()
+{
+    auto& io = ImGui::GetIO();
+
+    if (io.FontDefault == nullptr)
+        io.FontDefault = io.Fonts->Fonts.empty() ? io.Fonts->AddFontDefault() : io.Fonts->Fonts[0];
+}
+
+static bool UsesHQFont() { return modernTheme || Config::Instance()->UseHQFont.value_or_default(); }
+
+// The modern theme only looks right at whole numbers, so the menu is 1x or 2x with it
+static int ModernMenuScale(float scale) { return scale >= 1.5f ? 2 : 1; }
+
+// Font size in pixels at the given scale
+static float MenuFontSize(float scale)
+{
+    if (modernTheme)
+        return ModernTheme::FontSize() * (float) ModernMenuScale(scale);
+
+    return std::round(scale * fontSize);
+}
+
+// Called between frames, the theme can't change while the menu is drawn
+static void UpdateModernTheme()
+{
+    if ((Config::Instance()->Theme.value_or_default() == MenuTheme::Modern) == modernTheme)
+        return;
+
+    modernTheme = !modernTheme;
+
+    auto& io = ImGui::GetIO();
+
+    if (modernTheme)
+    {
+        EnsureDefaultFont();
+        classicFont = io.FontDefault;
+        io.FontDefault = ModernTheme::EnsureFonts(hack_compressed_compressed_data_base85);
+    }
+    else
+    {
+        io.FontDefault = classicFont;
+    }
+
+    MenuCommon::ApplyThemeStyle();
+    lastMenuScale = 0.0f; // Sizes are set when the scale changes
+}
+
 static void UpdateOverlayFont()
 {
     auto config = Config::Instance();
@@ -521,9 +581,7 @@ static void UpdateOverlayFont()
     if (wanted.empty() && std::abs(letterSpacing) < 0.01f)
         return;
 
-    // The menu keeps its font, the first one added would become the default
-    if (io.FontDefault == nullptr)
-        io.FontDefault = io.Fonts->Fonts.empty() ? io.Fonts->AddFontDefault() : io.Fonts->Fonts[0];
+    EnsureDefaultFont();
 
     ImFontConfig fontConfig;
     fontConfig.GlyphExtraAdvanceX = letterSpacing;
@@ -614,6 +672,34 @@ static std::string NameWithVersion(IFeature* feature)
 {
     const auto version = feature->Version();
     return StrFmt("%s %u.%u.%u", feature->ShortName().c_str(), version.major, version.minor, version.patch);
+}
+
+// Folder name of the custom Nvngx FG in use. A live switch changes State's copy from the FG evaluate's thread,
+// Nvngx_FG hands out its own under a lock.
+static std::string ActiveNvngxCustomName(const State& state)
+{
+    return Nvngx_FG::Managed() ? Nvngx_FG::ActiveCustomName() : state.activeFgNvngxCustom;
+}
+
+// The FG Nvngx config as it was before the first pick of a live switch that isn't done, kept as a whole so a volatile
+// value stays out of the ini, and the provider in use then. A rollback to that provider puts it back.
+struct NvngxPickSnapshot
+{
+    decltype(Config::FGNvngxReplacement) replacement;
+    std::string custom;
+    FGNvngxReplacement inUse;
+    std::string inUseCustom;
+};
+
+static std::optional<NvngxPickSnapshot> nvngxPickSnapshot;
+
+// Dimmed text on top of the last item of a list
+static void TextTag(const char* tag)
+{
+    if (ModernTheme::IsItemHighlighted())
+        ImGui::TextUnformatted(tag);
+    else
+        ImGui::TextDisabled("%s", tag);
 }
 
 // CARDS -----------------------------
@@ -719,7 +805,14 @@ ScopedCard::~ScopedCard()
 
     const ImU32 borderColor = ImGui::GetColorU32(ImGuiCol_Separator);
 
-    if (_hasTitle)
+    if (ModernTheme::IsActive())
+    {
+        const float gap = ModernTheme::Units(2.0f);
+        const float top = _hasTitle ? _titleMin.y + ModernTheme::Units(6.0f) : _min.y;
+        ModernTheme::DrawGroupBox(drawList, ImRect(_min.x, top, max.x, max.y), _hasTitle ? _titleMin.x - gap : 0.0f,
+                                  _hasTitle ? _titleMax.x + gap : 0.0f);
+    }
+    else if (_hasTitle)
     {
         // Same half pixel offsets as AddRect. Top line goes through the middle of the title, with a gap for it
         const float r = style.ChildRounding;
@@ -1285,7 +1378,7 @@ void MenuCommon::RenderUpscalerCombo(const API api, Upscaler currentUpscaler, co
             ImGui::SameLine();
             ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - style.WindowPadding.x -
                                                                       ImGui::CalcTextSize(tag).x));
-            ImGui::TextDisabled(tag);
+            TextTag(tag);
         }
     }
 
@@ -1928,9 +2021,19 @@ static ImVec4 legacyHdrToneMap(const ImVec4& color)
 static ImVec4 toneMapColor(const ImVec4& color);
 
 // Status colors shared by the whole menu
-static ImVec4 StatusOk() { return toneMapColor(ImVec4(0.35f, 0.85f, 0.45f, 1.f)); }
-static ImVec4 StatusWarn() { return toneMapColor(ImVec4(1.f, 0.8f, 0.f, 1.f)); }
-static ImVec4 StatusError() { return toneMapColor(ImVec4(1.f, 0.f, 0.f, 1.f)); }
+// Darker ones for the gray background of the modern theme
+static ImVec4 StatusOk()
+{
+    return toneMapColor(modernTheme ? ImVec4(0.f, 0.4f, 0.f, 1.f) : ImVec4(0.35f, 0.85f, 0.45f, 1.f));
+}
+static ImVec4 StatusWarn()
+{
+    return toneMapColor(modernTheme ? ImVec4(0.5f, 0.25f, 0.f, 1.f) : ImVec4(1.f, 0.8f, 0.f, 1.f));
+}
+static ImVec4 StatusError()
+{
+    return toneMapColor(modernTheme ? ImVec4(0.8f, 0.f, 0.f, 1.f) : ImVec4(1.f, 0.f, 0.f, 1.f));
+}
 
 static ImVec4 toneMapColor(const ImVec4& color)
 {
@@ -1978,6 +2081,61 @@ static ImVec4 toneMapColor(const ImVec4& color)
     }
 }
 
+// Plugins pick their text colors without knowing the theme, a light green made for the dark one is unreadable on the
+// gray of the modern one or the light one. Colors too close to the background are darkened or lightened until they are
+// readable, the others are kept as they are. Takes and returns SDR colors, before tone mapping
+static ImVec4 ReadableTextColor(const ImVec4& color)
+{
+    // WCAG relative luminance and contrast ratio
+    auto luminance = [](const ImVec4& c)
+    { return 0.2126f * srgbToLinear(c.x) + 0.7152f * srgbToLinear(c.y) + 0.0722f * srgbToLinear(c.z); };
+    auto contrast = [](float a, float b) { return (std::max(a, b) + 0.05f) / (std::min(a, b) + 0.05f); };
+
+    // Child windows of the menu are transparent, plugin tabs are drawn right on the window
+    const ImVec4& window = SdrColors[ImGuiCol_WindowBg];
+
+    // Towards black on light backgrounds, which keeps the hue and saturation, towards white on dark ones
+    const float windowLum = luminance(window);
+    const float target = contrast(0.0f, windowLum) >= contrast(1.0f, windowLum) ? 0.0f : 1.0f;
+
+    // The game shows through a see-through window (MenuBGColorA), counted as the worst case of it,
+    // black behind a light window and white behind a dark one
+    const float alpha = std::clamp(window.w, 0.0f, 1.0f);
+    const ImVec4 background(window.x * alpha + target * (1.0f - alpha), window.y * alpha + target * (1.0f - alpha),
+                            window.z * alpha + target * (1.0f - alpha), 1.0f);
+
+    // Same as normal text in WCAG AA
+    constexpr float minContrast = 4.5f;
+
+    const float backgroundLum = luminance(background);
+    if (contrast(luminance(color), backgroundLum) >= minContrast)
+        return color;
+
+    auto mixed = [&](float t)
+    {
+        return ImVec4(color.x + (target - color.x) * t, color.y + (target - color.y) * t,
+                      color.z + (target - color.z) * t, color.w);
+    };
+
+    // Smallest change that reaches the contrast, all the way to black or white when nothing else does
+    float low = 0.0f;
+    float high = 1.0f;
+
+    for (int i = 0; i < 16; i++)
+    {
+        const float mid = (low + high) * 0.5f;
+
+        if (contrast(luminance(mixed(mid)), backgroundLum) >= minContrast)
+            high = mid;
+        else
+            low = mid;
+    }
+
+    return mixed(high);
+}
+
+static ImVec4 pluginTextColor(const ImVec4& color) { return toneMapColor(ReadableTextColor(color)); }
+
 static void MenuHdrCheck(ImGuiIO io)
 {
     if (!_hdrTonemapApplied)
@@ -2002,8 +2160,10 @@ static void MenuHdrCheck(ImGuiIO io)
 
 static float MenuResolutionScale(ImGuiIO io)
 {
+    auto snap = [](float scale) { return modernTheme ? (float) ModernMenuScale(scale) : scale; };
+
     if (Config::Instance()->MenuScale.has_value())
-        return Config::Instance()->MenuScale.value();
+        return snap(Config::Instance()->MenuScale.value());
 
     // Calculate menu scale according to display resolution
     float y = State::Instance().screenHeight;
@@ -2022,7 +2182,7 @@ static float MenuResolutionScale(ImGuiIO io)
     if (result > 2.0f)
         result = 2.0f;
 
-    return result;
+    return snap(result);
 }
 
 inline static std::string GetSourceString(UINT source)
@@ -2074,8 +2234,17 @@ void MenuCommon::ApplyThemeStyle()
 
     ImGuiStyle& style = ImGui::GetStyle();
 
+    if (modernTheme)
+    {
+        // Already scaled
+        ModernTheme::ApplyStyle(style, (int) MenuResolutionScale(ImGui::GetIO()), toneMapColor);
+        _hdrTonemapApplied = false;
+        MenuHdrCheck(ImGui::GetIO());
+        return;
+    }
+
     auto conf = Config::Instance();
-    bool lightTheme = conf->LightTheme.value_or_default();
+    bool lightTheme = conf->Theme.value_or_default() == MenuTheme::Light;
 
     style.WindowRounding = conf->MenuRounding.value_or_default();
     style.ChildRounding = 2.0f;
@@ -2390,7 +2559,7 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
 
     ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
 
-    state.gameFrameRate.SetEnabled(state.activeFgInput != FGInput::NoFG && state.activeFgInput != FGInput::ForceXeLL);
+    state.gameFrameRate.SetEnabled(state.activeFgInput != FGInput::NoFG);
     ctx.baseFrameTimeMs = state.gameFrameRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
     {
@@ -2694,6 +2863,7 @@ void MenuCommon::BeginMenuFrameIfNeeded(RenderMenuContext& ctx)
 
         MenuHdrCheck(io);
         UpdateOverlayFont();
+        UpdateModernTheme();
         ImGui::NewFrame();
 
         newFrame = true;
@@ -2746,8 +2916,8 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
                 if (io.DisplaySize.y > baseScaleHeight)
                     splashScale = io.DisplaySize.y / baseScaleHeight;
 
-                if (config->UseHQFont.value_or_default())
-                    ImGui::PushFontSize(std::round(splashScale * fontSize));
+                if (UsesHQFont())
+                    ImGui::PushFontSize(MenuFontSize(splashScale));
                 else
                     ImGui::SetWindowFontScale(splashScale);
 
@@ -2757,7 +2927,7 @@ void MenuCommon::RenderSplashWindow(RenderMenuContext& ctx)
 
                 splashSize = ImGui::GetWindowSize();
 
-                if (config->UseHQFont.value_or_default())
+                if (UsesHQFont())
                     ImGui::PopFontSize();
 
                 ImGui::End();
@@ -2794,14 +2964,14 @@ void MenuCommon::RenderNotifications(RenderMenuContext& ctx)
     float notificationScale = 0.5f + slope * (screenHeight - 480.f);
     notificationScale = std::clamp(notificationScale, 0.5f, 2.0f);
 
-    if (config->UseHQFont.value_or_default())
-        ImGui::PushFontSize(std::round(notificationScale * fontSize));
+    if (UsesHQFont())
+        ImGui::PushFontSize(MenuFontSize(notificationScale));
 
     // No fallback font, SetWindowFontScale needs to be called after Begin()
 
     ImGui::RenderNotifications(ImGuiToastPos::TopCenter, notificationScale, tonemapRequired);
 
-    if (config->UseHQFont.value_or_default())
+    if (UsesHQFont())
         ImGui::PopFontSize();
 }
 
@@ -3018,7 +3188,11 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             }
 
             // Overlay font and size, the menu's unless set
-            const float overlayFontPx = std::round(fpsScale * config->FpsOverlayFontSize.value_or(fontSize));
+            float overlayFontPx = std::round(fpsScale * config->FpsOverlayFontSize.value_or(fontSize));
+
+            // The bitmap font only has whole multiples of its size
+            if (modernTheme && gOverlayFont == nullptr)
+                overlayFontPx = ModernTheme::SnapFontSize(overlayFontPx);
 
             if (gOverlayFont != nullptr)
                 ImGui::PushFont(gOverlayFont, overlayFontPx);
@@ -3072,13 +3246,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 fgText = formatFg("FFX", Nvngx_FG::getMaxFakeFramesCount());
             }
-            else if (activeNvngxFg == FGNvngxReplacement::Combo)
-            {
-                fgText = formatFg("Combo", Nvngx_FG::getMaxFakeFramesCount());
-            }
             else if (activeNvngxFg == FGNvngxReplacement::Custom)
             {
-                fgText = formatFg(state.activeFgNvngxCustom, Nvngx_FG::getMaxFakeFramesCount());
+                fgText = formatFg(ActiveNvngxCustomName(state), Nvngx_FG::getMaxFakeFramesCount());
             }
             else if (state.activeFgOutput == FGOutput::DLSSG && fg)
             {
@@ -3128,6 +3298,8 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             const bool compact = config->FpsOverlayCompactLabels.value_or_default();
             auto L = [compact](const char* full, const char* shorter) { return std::string(compact ? shorter : full); };
             const bool averages = !config->FpsOverlayHideAverages.value_or_default();
+            const bool hideApi = config->FpsOverlayHideApi.value_or_default();
+            const bool hideUpscaler = config->FpsOverlayHideUpscaler.value_or_default();
 
             std::string featureText;
 
@@ -3225,7 +3397,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             else
             {
                 OverlayLine line;
-                line.Label(api + L(" | FPS: ", " | FPS ")).Value("fps", fpsValue);
+                line.Label((hideApi ? std::string() : api + " | ") + L("FPS: ", "FPS ")).Value("fps", fpsValue);
 
                 if (fpsRow == FpsOverlayFpsRow_FrameTime)
                     line.Label(", ").Value("fpsFrameTime", StrFmt("%.2f ms", shown.frameTime));
@@ -3236,7 +3408,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 if (!fgText.empty())
                     line.Label(" (" + fgText + ")");
 
-                if (!featureText.empty())
+                if (!featureText.empty() && !hideUpscaler)
                     line.Label(" | " + featureText);
 
                 rows[OverlayRow_Fps] = std::move(line);
@@ -3553,12 +3725,6 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     ImGui::PopStyleColor();
                 };
 
-                // OverlayLine frameIds;
-                // frameIds.Label("FGId: ")
-                //     .Value("lowLatencyFgId", StrFmt("%llu", localFrameCount))
-                //     .Label(", RfxId: ")
-                //     .Value("lowLatencyRfxId", StrFmt("%llu", state.reflexFrameId));
-                // drawLine(frameIds);
                 OverlayLine wholeFrame;
                 wholeFrame.Label("Low latency timings, whole frame: ")
                     .Value("lowLatencyFrame", StrFmt("%.1fms", rangeInNs / 1000.0));
@@ -3751,13 +3917,6 @@ void MenuCommon::RenderMainMenuHeaderMessages(RenderMenuContext& ctx)
             std::scoped_lock lock(state.versionCheckMutex);
             state.versionCheckError.clear();
         }
-        // Disabled error message
-        // else if (!versionStatus.error.empty())
-        //{
-        //    ImGui::Spacing();
-        //    ImGui::TextColored(toneMapColor(ImVec4(1.f, 0.4f, 0.f, 1.f)), "%s", versionStatus.error.c_str());
-        //    ImGui::Spacing();
-        //}
     }
 
     if (state.nvngxIniDetected)
@@ -3783,8 +3942,8 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
     {
         ImGui::Spacing();
 
-        if (config->UseHQFont.value_or_default())
-            ImGui::PushFontSize(std::round(fontSize * menuResScale * 2.0f));
+        if (UsesHQFont())
+            ImGui::PushFontSize(modernTheme ? MenuFontSize(menuResScale) : MenuFontSize(menuResScale * 2.0f));
         else
             ImGui::SetWindowFontScale(menuResScale * 2.0f);
 
@@ -3814,7 +3973,7 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
                         joinedUpscalers.c_str());
             ImGui::PopTextWrapPos();
 
-            if (config->UseHQFont.value_or_default())
+            if (UsesHQFont())
                 ImGui::PopFontSize();
             else
                 ImGui::SetWindowFontScale(menuResScale);
@@ -3833,7 +3992,7 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
             ImGui::PopTextWrapPos();
             ImGui::Spacing();
 
-            if (config->UseHQFont.value_or_default())
+            if (UsesHQFont())
                 ImGui::PopFont();
             else
                 ImGui::SetWindowFontScale(menuResScale);
@@ -3845,8 +4004,8 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
     {
         ImGui::Spacing();
 
-        if (config->UseHQFont.value_or_default())
-            ImGui::PushFontSize(std::round(fontSize * menuResScale * 2.0f));
+        if (UsesHQFont())
+            ImGui::PushFontSize(modernTheme ? MenuFontSize(menuResScale) : MenuFontSize(menuResScale * 2.0f));
         else
             ImGui::SetWindowFontScale(menuResScale * 2.0f);
 
@@ -3855,7 +4014,7 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
                     currentFeature->Name().c_str());
         ImGui::PopTextWrapPos();
 
-        if (config->UseHQFont.value_or_default())
+        if (UsesHQFont())
             ImGui::PopFont();
         else
             ImGui::SetWindowFontScale(menuResScale);
@@ -4453,15 +4612,6 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                         "Override to potentially improve image quality\n"
                         "Press apply after enable/disable");
 
-            /*
-            auto currentPresetIndex = GetPresetIndex(currentFeature, true);
-
-            if (currentPresetIndex == 0)
-                ImGui::Text("Current Preset: Default");
-            else
-                ImGui::Text("Current Preset: %c", 64 + currentPresetIndex);
-            */
-
             ImGui::BeginDisabled(!config->DLSSDRenderPresetOverride.value_or_default() /*|| overridden*/);
             ImGui::PushItemWidth(135.0f * menuResScale);
 
@@ -4479,15 +4629,6 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
             ShowTooltip("Each render preset has it strengths and weaknesses\n"
                         "Override to potentially improve image quality\n"
                         "Press Apply after enable/disable");
-
-            /*
-            auto currentPresetIndex = GetPresetIndex(currentFeature, false);
-
-            if (currentPresetIndex == 0)
-                ImGui::Text("Current Preset: Default");
-            else
-                ImGui::Text("Current Preset: %c", 64 + currentPresetIndex);
-            */
 
             ImGui::BeginDisabled(!config->RenderPresetOverride.value_or_default() /*|| overridden*/);
 
@@ -4568,64 +4709,6 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
     }
 }
 
-// Draws a line wherever an integer slider switches to the next step, so it's visible where to click
-static void DrawSliderStepMarks(const ImVec2& framePos, float frameWidth, float frameHeight, int stepCount)
-{
-    if (stepCount < 2)
-        return;
-
-    constexpr float grabPadding = 2.0f; // Hardcoded in ImGui as well
-    const float sliderSize = frameWidth - grabPadding * 2.0f;
-    const float grabSize =
-        std::min(std::max(sliderSize / (float) stepCount, ImGui::GetStyle().GrabMinSize), sliderSize);
-    const float firstGrabCenter = framePos.x + grabPadding + grabSize * 0.5f;
-    const float grabTravel = (sliderSize - grabSize) / (float) (stepCount - 1);
-    const float inset = frameHeight * 0.2f;
-    const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text, 0.35f);
-    auto drawList = ImGui::GetWindowDrawList();
-
-    for (int step = 1; step < stepCount; step++)
-    {
-        // Snapped to the pixel grid to keep the 1 px line sharp, AddLine already centers it on the pixel
-        const float x = std::floor(firstGrabCenter + grabTravel * ((float) step - 0.5f));
-        drawList->AddLine(ImVec2(x, framePos.y + inset), ImVec2(x, framePos.y + frameHeight - inset), color);
-    }
-}
-
-// Integer slider over [0, stepCount) with step marks and stepName(step) as the shown text
-// Clicking a step applies it right away, while dragging only applies the step it's released on,
-// so switching e.g. from Off to 4X doesn't go through every mode in between
-// Returns true when step got changed
-static bool RenderStepSlider(const char* label, int& step, int stepCount,
-                             const std::function<std::string(int)>& stepName)
-{
-    // Step under the grab during a drag, -1 when not dragging
-    auto storage = ImGui::GetStateStorage();
-    const ImGuiID id = ImGui::GetID(label);
-    const int draggedStep = storage->GetInt(id, -1);
-    int shownStep = draggedStep >= 0 ? draggedStep : step;
-
-    const ImVec2 sliderPos = ImGui::GetCursorScreenPos();
-    const float sliderWidth = ImGui::CalcItemWidth();
-    const float sliderHeight = ImGui::GetFrameHeight();
-    ImGui::SliderInt(label, &shownStep, 0, stepCount - 1, stepName(shownStep).c_str(), ImGuiSliderFlags_NoInput);
-    DrawSliderStepMarks(sliderPos, sliderWidth, sliderHeight, stepCount);
-
-    // The click itself moves the grab on the activation frame, that's the only change applied immediately
-    const bool apply = (ImGui::IsItemActivated() || ImGui::IsItemDeactivated()) && shownStep != step;
-
-    if (ImGui::IsItemActive())
-        storage->SetInt(id, shownStep);
-    else if (draggedStep >= 0)
-        storage->SetInt(id, -1);
-
-    if (!apply)
-        return false;
-
-    step = shownStep;
-    return true;
-}
-
 // Slider for overriding the game's FG ratio: Off, Default (no override), 2X, 3X... up to maxInterpolationCount
 static bool RenderRatioOverrideSlider(const char* label, CustomOptional<int, NoDefault>& setting,
                                       int maxInterpolationCount)
@@ -4640,7 +4723,7 @@ static bool RenderRatioOverrideSlider(const char* label, CustomOptional<int, NoD
         return step == 0 ? "Off" : step == 1 ? "Default" : std::format("{}X", step);
     };
 
-    if (!RenderStepSlider(label, index, maxInterpolationCount + 2, stepName))
+    if (!ModernTheme::StepSlider(label, index, maxInterpolationCount + 2, stepName))
         return false;
 
     if (index == 1)
@@ -4727,6 +4810,126 @@ static void RenderFGStatus(State& state, Config* config)
     }
 }
 
+// MenuCommon::ShowTooltip for the free functions
+static void OverlapTip(const char* tip)
+{
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", tip);
+}
+
+// FG overlap (framegen/overlap/): the hosts are DLSSG via Nvngx as FG Input and the DLSSG and Flip Meter outputs, whose
+// evaluates all go through Nvngx_FG on D3D12. On Vulkan only OptiScaler's Streamline has a variant of its own, which
+// knows no modes: anything but Off turns it on.
+static void RenderFGOverlap(State& state, Config* config, float menuResScale)
+{
+    const bool nvngxInput = state.activeFgInput == FGInput::NvngxFG;
+    const bool dlssgOutput = state.activeFgOutput == FGOutput::DLSSG;
+    const bool flipMeter = state.activeFgOutput == FGOutput::FlipMeter;
+
+    if (!nvngxInput && !dlssgOutput && !flipMeter)
+        return;
+
+    const bool dx12 = state.api == API::DX12 || state.swapchainApi == API::DX12;
+    const bool vulkan = !dx12 && (state.api == API::Vulkan || state.swapchainApi == API::Vulkan);
+
+    if (vulkan && !dlssgOutput)
+        return;
+
+    if (auto ch = ScopedCollapsingHeader("FG Overlap (experimental)"); !ch.IsHeaderOpen())
+        return;
+
+    ScopedIndent indent {};
+    ImGui::Spacing();
+
+    static const char* what = "Starts the game's next frame while the generated frames are still being made.\n"
+                              "Can raise the frame rate when the GPU is the limit.";
+
+    if (vulkan)
+    {
+        if (bool overlap = config->FGOverlap.value_or_default() != FGOverlapMode::Off;
+            ImGui::Checkbox("Overlap", &overlap))
+        {
+            config->FGOverlap = overlap ? FGOverlapMode::AfterCapture : FGOverlapMode::Off;
+        }
+
+        OverlapTip(std::format("{}\nTurns on after a few frames, with one short FG restart.", what).c_str());
+        ImGui::Spacing();
+        return;
+    }
+
+    const bool native = Nvngx_FG::ActiveType() == FGNvngxReplacement::None;
+    // The replacement copies its inputs itself, otherwise OptiScaler does where it can
+    const bool byReplacement = Nvngx_FG::supportsCaptureList() && !config->NvngxFGMakeDepthCopy.value_or_default();
+    const bool byOptiScaler = !byReplacement && !native && !Nvngx_FG::dx12OutputsWrittenLater();
+
+    // Why the overlap can't be used with what's active, null when it can
+    const char* reason = nullptr;
+
+    if (native)
+        reason = "Not available with NVIDIA's own DLSSG, pick an FG Nvngx Replacement";
+    else if (!byReplacement && !byOptiScaler)
+        reason = "Not available with this FG Nvngx Replacement";
+    else if (NvngxReprojection_Dx12::Enabled())
+        reason = "Not available while the reprojection is on";
+
+    // Applied from the next set of generated frames, no restart. Turning it off stays possible whatever is active.
+    static const char* modes[] = { "Off", "Safe (3X and up)", "Aggressive (2X too)" };
+    int mode = (int) config->FGOverlap.value_or_default();
+
+    ImGui::BeginDisabled(reason != nullptr && mode == (int) FGOverlapMode::Off);
+    ImGui::PushItemWidth(220.0f * menuResScale);
+
+    if (ImGui::Combo("Overlap", &mode, modes, IM_ARRAYSIZE(modes)))
+        config->FGOverlap = (FGOverlapMode) mode;
+
+    ImGui::PopItemWidth();
+    ImGui::EndDisabled();
+
+    OverlapTip(reason != nullptr ? reason
+                                 : std::format("{}\n\n"
+                                               "Safe: the game goes on after the first generated frame.\n"
+                                               "Aggressive: it goes on right away. Glitches in generated frames?\n"
+                                               "Use Safe.",
+                                               what)
+                                       .c_str());
+
+    if (config->FGOverlap.value_or_default() == FGOverlapMode::Off)
+    {
+        ImGui::Spacing();
+        return;
+    }
+
+    int maxFrames = config->FGOverlapMaxFrames.value_or_default();
+    ImGui::PushItemWidth(220.0f * menuResScale);
+
+    if (ImGui::SliderInt("Max overlapped frames", &maxFrames, 0, 8, maxFrames == 0 ? "No limit" : "%d"))
+        config->FGOverlapMaxFrames = maxFrames;
+
+    ImGui::PopItemWidth();
+    OverlapTip("Only matters at 5X and up: overlapping more generated frames\n"
+               "than this tends to lower the frame rate. Default 3.");
+
+    if (reason != nullptr)
+    {
+        ImGui::TextColored(StatusWarn(), "%s", reason);
+    }
+    else
+    {
+        if (auto status = FGOverlapCore_Dx12::Status(); !status.empty())
+            ImGui::TextWrapped("%s", status.c_str());
+
+        ImGui::TextDisabled(byReplacement ? "Inputs are copied by the FG replacement"
+                                          : "Inputs are copied by OptiScaler (uses more VRAM)");
+
+        // DLSSG via Nvngx with the overlap turned on after the game started
+        if (FGOverlapPacer::Unpaced())
+            ImGui::TextColored(StatusWarn(), "Turned on while the game runs: frame pacing is off.\n"
+                                             "Save the settings and restart the game.");
+    }
+
+    ImGui::Spacing();
+}
+
 void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
@@ -4811,7 +5014,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         { FGOutput::FSRFG, "FSR FG", "FSR3/4-FG, RDNA4 autoupgrades to FSR4-FG\n\nFSR4-FG sometimes better/worse than XeFG" },
         { FGOutput::DLSSG, "DLSSG", "DLSSG output\nCan be used in conjuction with Nukem's for example" },
         { FGOutput::XeFG, "XeFG", "XeFG - heaviest, but best universal FG\n\nXeFG 3 overall deals best with HUD\n\nEnable UI Composition if HUD ghosting" },
-        { FGOutput::Reprojection, "Reprojection (WIP)", "Reprojects the game image using new mouse data\nKinda like Reflex 2, perceived latency improvement\n\n- REQUIRES DLSSG VIA STREAMLINE AS INPUT\n- Only works with first person perspective games\n- Only mouse, no controller\n- If possible, disable any mouse/camera smoothing in the game\n" },
+        { FGOutput::Reprojection, "Reprojection (WIP)", "Moves the finished image to where the camera looks right now\nPerceived latency improvement\n\n- REQUIRES DLSSG VIA STREAMLINE AS INPUT\n- With frame generation: pick DLSSG via Nvngx as input, or DLSSG or Flip Meter as output, then turn on Reprojection in its settings\n- Best with a mouse in first person games\n- Controllers and third person need the game camera, mostly Unreal Engine games\n- If possible, disable any mouse/camera smoothing in the game\n" },
         { FGOutput::FlipMeter, "Flip Meter (WIP)", "Frames of a FG Nvngx Replacement, paced by AMD's driver flip metering\n\n- AMD only, needs driver support\n- Only generates in exclusive or borderless fullscreen\n- Works with Anti-Lag 2" },
     };
 
@@ -4846,14 +5049,14 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
     // Flip meter output requirements, the driver is only asked once its swapchain gets created
     auto constexpr flipMeterOutputIndex = (uint32_t) FGOutput::FlipMeter;
-    outputOptions[flipMeterOutputIndex].set_disabled(state.swapchainApi != API::DX12, "Unsupported API");
+    outputOptions[flipMeterOutputIndex].set_disabled(state.swapchainApi == API::DX11, "Unsupported API");
     outputOptions[flipMeterOutputIndex].set_disabled(primaryGpu.vendorId != VendorId::AMD, "Unsupported hardware");
     outputOptions[flipMeterOutputIndex].set_disabled(!state.amdFlipMeterSupported.value_or(true),
                                                      "Flip metering isn't supported by the driver");
     // Unsupported FG input selected
     const auto currentInputIndex = (uint32_t) state.activeFgInput;
-    if (config->FGInput != FGInput::NoFG && inputOptions.size() > currentInputIndex &&
-        inputOptions[currentInputIndex].disabled && state.activeFgInput == config->FGInput)
+    if (config->FGInput != FGInput::NoFG && inputOptions[currentInputIndex].disabled &&
+        state.activeFgInput == config->FGInput)
     {
         LOG_WARN("Resetting FGInput to NoFG: {}", inputOptions[currentInputIndex].label);
         config->FGInput = FGInput::NoFG;
@@ -4865,8 +5068,8 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 
     // Unsupported FG output selected
     const auto currentOutputIndex = (uint32_t) state.activeFgOutput;
-    if (config->FGOutput != FGOutput::NoFG && outputOptions.size() > currentOutputIndex &&
-        outputOptions[currentOutputIndex].disabled && state.activeFgOutput == config->FGOutput)
+    if (config->FGOutput != FGOutput::NoFG && outputOptions[currentOutputIndex].disabled &&
+        state.activeFgOutput == config->FGOutput)
     {
         LOG_WARN("Resetting FGOutput to NoFG: {}", outputOptions[currentOutputIndex].label);
         config->FGOutput = FGOutput::NoFG;
@@ -4890,10 +5093,6 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         { FGNvngxReplacement::FFX, "FSR 3/4 FG", "FSR 3/4 FG using the FFX upgrade\n\n"
                                                  "Partially based on Nukems, uses SL swapchain\n"
                                                  "Possibly better performance and frame pacing compared to FSR-FG output"},
-        { FGNvngxReplacement::Combo, "FFX + Enabler", "Use if FSR4-FG is supported, otherwise stick to Enabler\n\n"
-                                                      "FFX used for the middle fake frame, Enabler for the rest\n\n"
-                                                      "2x - FFX\n3x - Enabler\n4x - FFX + Enabler\n5x - Enabler\n6x - FFX + Enabler\n\n"
-                                                      "Due to pacing, only odd number of fake frames are able to use FFX"},
     };
 
     // clang-format on
@@ -4933,6 +5132,20 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         nvngxOptions[fgNvngxNoneIndex].set_hidden(true);
     }
 
+    // Managed, a pick is applied live: real DLSSG only when its NGX runtime is inited for the API. Its provider loads
+    // nothing, Prepare is cheap for it.
+    const bool nvngxLive = Nvngx_FG::Managed();
+
+    if (nvngxLive && !nvngxOptions[fgNvngxNoneIndex].disabled && state.activeFgNvngx != FGNvngxReplacement::None)
+    {
+        bool nativeDx12 = false;
+        bool nativeVulkan = false;
+        Nvngx_FG::Prepare(FGNvngxReplacement::None, {}, &nativeDx12, &nativeVulkan);
+
+        nvngxOptions[fgNvngxNoneIndex].set_disabled(state.swapchainApi == API::Vulkan ? !nativeVulkan : !nativeDx12,
+                                                    "Real DLSSG isn't loaded in this session");
+    }
+
     auto constexpr fgNvngxNukemsIndex = (uint32_t) FGNvngxReplacement::Nukems;
     nvngxOptions[fgNvngxNukemsIndex].set_disabled(!state.nukemsFgFileAvailable,
                                                   "Missing dlssg_to_fsr3_amd_is_better.dll");
@@ -4956,12 +5169,6 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         nvngxOptions[fgNvngxFfxIndex].set_disabled(!FfxApiProxy::IsFGReady(false),
                                                    "Missing amd_fidelityfx_framegeneration_dx12.dll");
 
-    auto constexpr fgNvngxComboIndex = (uint32_t) FGNvngxReplacement::Combo;
-    nvngxOptions[fgNvngxComboIndex].set_disabled(state.swapchainApi == API::Vulkan, "Unsupported API");
-    nvngxOptions[fgNvngxComboIndex].set_disabled(
-        !FfxApiProxy::IsFGReady(false) || !state.artursFgFileAvailable,
-        "Missing amd_fidelityfx_framegeneration_dx12.dll\nor missing dlss-enabler-headless.dll");
-
     // TODO: Automatically switch to any other option
 
     if (!config->FGNvngxReplacement.has_value())
@@ -4974,13 +5181,48 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
                _stricmp(state.fgNvngxCustom.c_str(), name.c_str()) == 0;
     };
 
+    const bool nvngxSwitchPending = Nvngx_FG::SwitchPending();
+
+    // Streamline asks for the maximum generated frames once, a provider picked later can't raise what the game offers
+    auto nvngxTooltip = [&](const char* tip) -> std::string
+    {
+        if (!nvngxLive)
+            return tip;
+
+        return std::string(tip) + "\n\nApplies immediately\n"
+                                  "The max frame multiplier the game offers can stay limited\n"
+                                  "to what was available at startup until a restart";
+    };
+
+    auto optionLabel = [&](FGNvngxReplacement value)
+    { return (uint32_t) value < nvngxOptions.size() ? nvngxOptions[(uint32_t) value].label : std::string("Unknown"); };
+
     auto nvngxCombo = [&](const char* label)
     {
+        // Applied live it shows the provider in use, or the pick while its switch is pending. The config can differ
+        // from the provider in use without a pick (GPU detection, fallbacks), picking an entry is what applies it.
+        const bool showActive = nvngxLive && !nvngxSwitchPending;
         auto current = config->FGNvngxReplacement.value_or_default();
 
-        if (current == FGNvngxReplacement::Custom)
+        if (showActive)
+        {
+            current = state.activeFgNvngx;
+
+            if (current == FGNvngxReplacement::Custom)
+            {
+                const auto activeCustom = ActiveNvngxCustomName(state);
+                current = (FGNvngxReplacement) (fgNvngxCustomIndex +
+                                                (std::ranges::find_if(
+                                                     customFgs, [&](const std::string& name)
+                                                     { return _stricmp(activeCustom.c_str(), name.c_str()) == 0; }) -
+                                                 customFgs.begin()));
+            }
+        }
+        else if (current == FGNvngxReplacement::Custom)
+        {
             current = (FGNvngxReplacement) (fgNvngxCustomIndex +
                                             (std::ranges::find_if(customFgs, isActiveCustomFg) - customFgs.begin()));
+        }
 
         auto selected = current;
         PopulateCombo(label, selected, nvngxOptions);
@@ -4988,448 +5230,512 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         if (selected == current)
             return;
 
+        // What the config was before the pick, a live switch that can't be requested puts it back. Kept as a whole so
+        // a volatile value stays out of the ini, and a switch requested before stays the target.
+        const auto previousReplacement = config->FGNvngxReplacement;
+        const auto previousCustom = state.fgNvngxCustom;
+
+        auto type = selected;
+        std::string customName;
+
         if ((uint32_t) selected >= fgNvngxCustomIndex)
         {
-            state.fgNvngxCustom = customFgs[(uint32_t) selected - fgNvngxCustomIndex];
-            config->FGNvngxReplacement = FGNvngxReplacement::Custom;
+            type = FGNvngxReplacement::Custom;
+            customName = customFgs[(uint32_t) selected - fgNvngxCustomIndex];
+        }
+
+        state.fgNvngxCustom = customName;
+        config->FGNvngxReplacement = type;
+
+        if (!nvngxLive)
+            return;
+
+        // Prepare loads the provider, RequestSwitch then finds it loaded
+        bool dx12 = false;
+        bool vulkan = false;
+        const char* reason = nullptr;
+
+        if (!Nvngx_FG::Prepare(type, customName, &dx12, &vulkan))
+            reason = "it can't be loaded";
+        else if (state.swapchainApi == API::Vulkan && !vulkan)
+            reason = "it doesn't support Vulkan";
+        else if (state.swapchainApi == API::DX12 && !dx12)
+            reason = "it doesn't support DX12";
+        else if (!Nvngx_FG::RequestSwitch(type, customName))
+            reason = "it can't be loaded";
+
+        if (reason == nullptr)
+        {
+            // A pick while an earlier one is pending keeps the config from before that one
+            if (!nvngxPickSnapshot.has_value())
+            {
+                nvngxPickSnapshot = NvngxPickSnapshot { previousReplacement, previousCustom, state.activeFgNvngx,
+                                                        ActiveNvngxCustomName(state) };
+            }
+
+            LOG_INFO("FG Nvngx switch to {} requested", optionLabel(selected));
+            return;
+        }
+
+        config->FGNvngxReplacement = previousReplacement;
+        state.fgNvngxCustom = previousCustom;
+
+        LOG_WARN("Can't switch FG Nvngx to {}, {}", optionLabel(selected), reason);
+
+        ImGuiToast notification { ImGuiToastType::Warning, 10000 };
+        notification.setTitle("FG Nvngx");
+        notification.setContent("Can't switch to %s, %s.\nStaying on %s.", optionLabel(selected).c_str(), reason,
+                                optionLabel(current).c_str());
+        ImGui::InsertNotification(notification);
+    };
+
+    SectionTitle("Frame Generation");
+    ShowTooltip("Which copium do you choose?");
+
+    if (ImGui::BeginTable("fgSelection", 1, ImGuiTableFlags_SizingStretchSame))
+    {
+        ImGui::TableNextColumn();
+
+        PopulateCombo("FG Input", config->FGInput, inputOptions);
+        ShowTooltip("The data source to be used for FG\n"
+                    "The native FG which the game supports");
+
+        ImGui::TableNextColumn();
+
+        if (replaceFgOutputWithNvngx)
+        {
+            // Disable None?
+            nvngxCombo("FG Nvngx");
+            ShowTooltip(nvngxTooltip("What backend to use instead of the real DLSSG").c_str());
         }
         else
         {
-            state.fgNvngxCustom.clear();
-            config->FGNvngxReplacement = selected;
+            PopulateCombo("FG Output", config->FGOutput, outputOptions);
+            ShowTooltip("The FG that you will actually be using");
         }
-    };
 
-    if (state.activeFgInput != FGInput::ForceXeLL)
-    {
-        SectionTitle("Frame Generation");
-        ShowTooltip("Which copium do you choose?");
-
-        if (ImGui::BeginTable("fgSelection", 1, ImGuiTableFlags_SizingStretchSame))
+        if (showNvngxFgDowndown)
         {
             ImGui::TableNextColumn();
 
-            PopulateCombo("FG Input", config->FGInput, inputOptions);
-            ShowTooltip("The data source to be used for FG\n"
-                        "The native FG which the game supports");
+            nvngxCombo("FG Nvngx Replacement");
+            ShowTooltip(nvngxTooltip(config->FGOutput == FGOutput::FlipMeter
+                                         ? "What backend generates the frames"
+                                         : "What backend to use instead of the real DLSSG")
+                            .c_str());
+        }
 
+        // Custom FFX FGs of the swapchain API, DX11 runs the DX12 one
+        const auto customFsrFgs = CustomProviders::List(
+            state.swapchainApi == API::Vulkan ? CustomProviders::Kind::FfxFgVk : CustomProviders::Kind::FfxFg);
+
+        if (config->FGOutput == FGOutput::FSRFG && !customFsrFgs.empty())
+        {
             ImGui::TableNextColumn();
 
-            if (replaceFgOutputWithNvngx)
+            auto provider = config->FSRFGProvider.value_or("");
+
+            if (ImGui::BeginCombo("FSR FG Provider", provider.empty() ? "Default" : provider.c_str()))
             {
-                // Disable None?
-                nvngxCombo("FG Nvngx");
-                ShowTooltip("What backend to use instead of the real DLSSG");
-            }
-            else
-            {
-                PopulateCombo("FG Output", config->FGOutput, outputOptions);
-                ShowTooltip("The FG that you will actually be using");
-            }
+                if (ImGui::Selectable("Default", provider.empty()))
+                    config->FSRFGProvider.reset();
 
-            if (showNvngxFgDowndown)
-            {
-                ImGui::TableNextColumn();
-
-                nvngxCombo("FG Nvngx Replacement");
-                ShowTooltip(config->FGOutput == FGOutput::FlipMeter ? "What backend generates the frames"
-                                                                    : "What backend to use instead of the real DLSSG");
-            }
-
-            // Custom FFX FGs of the swapchain API, DX11 runs the DX12 one
-            const auto customFsrFgs = CustomProviders::List(
-                state.swapchainApi == API::Vulkan ? CustomProviders::Kind::FfxFgVk : CustomProviders::Kind::FfxFg);
-
-            if (config->FGOutput == FGOutput::FSRFG && !customFsrFgs.empty())
-            {
-                ImGui::TableNextColumn();
-
-                auto provider = config->FSRFGProvider.value_or("");
-
-                if (ImGui::BeginCombo("FSR FG Provider", provider.empty() ? "Default" : provider.c_str()))
+                for (auto& name : customFsrFgs)
                 {
-                    if (ImGui::Selectable("Default", provider.empty()))
-                        config->FSRFGProvider.reset();
-
-                    for (auto& name : customFsrFgs)
-                    {
-                        if (ImGui::Selectable(name.c_str(), _stricmp(provider.c_str(), name.c_str()) == 0))
-                            config->FSRFGProvider = name;
-                    }
-
-                    ImGui::EndCombo();
+                    if (ImGui::Selectable(name.c_str(), _stricmp(provider.c_str(), name.c_str()) == 0))
+                        config->FSRFGProvider = name;
                 }
 
-                ShowTooltip("FFX frame generation and swapchain used by FSR FG\n"
-                            "Custom ones are from custom\\<name>\\ffx_fg(_vk) or plugins");
+                ImGui::EndCombo();
             }
 
-            ImGui::EndTable();
+            ShowTooltip("FFX frame generation and swapchain used by FSR FG\n"
+                        "Custom ones are from custom\\<name>\\ffx_fg(_vk) or plugins");
         }
 
-        // Try to avoid having None selected when the gpu doesn't support DLSSG + some fallbacks
-        if (!maySupportDlssg && (replaceFgOutputWithNvngx || showNvngxFgDowndown) &&
-            config->FGNvngxReplacement.value_or_default() == FGNvngxReplacement::None)
+        ImGui::EndTable();
+    }
+
+    // Try to avoid having None selected when the gpu doesn't support DLSSG + some fallbacks.
+    // Applied live only a pick changes the provider, the combo shows the one in use and the core's rollbacks
+    // put the config back to it.
+    if (!nvngxLive && !maySupportDlssg && (replaceFgOutputWithNvngx || showNvngxFgDowndown) &&
+        config->FGNvngxReplacement.value_or_default() == FGNvngxReplacement::None)
+    {
+        if (state.nukemsFgFileAvailable)
+            config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Nukems);
+
+        else if (state.artursFgFileAvailable)
+            config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Arturs);
+
+        else if (FfxApiProxy::IsFGReady(false))
+            config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::FFX);
+
+        else if (!customFgs.empty())
         {
-            if (state.nukemsFgFileAvailable)
-                config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Nukems);
+            state.fgNvngxCustom = customFgs[0];
+            config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Custom);
+        }
+    }
 
-            else if (state.artursFgFileAvailable)
-                config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Arturs);
+    // Applied live a pick needs no restart, any other difference to the config comes from GPU detection or a
+    // fallback and isn't the user's
+    const bool nvngxFgChanged =
+        (replaceFgOutputWithNvngx || showNvngxFgDowndown) && !nvngxLive &&
+        (state.activeFgNvngx != config->FGNvngxReplacement.value_or_default() ||
+         (state.activeFgNvngx == FGNvngxReplacement::Custom && !isActiveCustomFg(state.activeFgNvngxCustom)));
+    // XeFG input to XeFG output runs without OptiScaler's FG output
+    auto configFgOutput = config->FGOutput.value_or_default();
 
-            else if (FfxApiProxy::IsFGReady(false))
-                config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::FFX);
+    if (config->FGInput.value_or_default() == FGInput::XeFG && configFgOutput == FGOutput::XeFG)
+        configFgOutput = FGOutput::NoFG;
 
-            else if (!customFgs.empty())
-            {
-                state.fgNvngxCustom = customFgs[0];
-                config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::Custom);
-            }
+    state.fgSettingsChanged =
+        state.activeFgOutput != configFgOutput || state.activeFgInput != config->FGInput.value_or_default() ||
+        nvngxFgChanged || _stricmp(state.activeFsrFgProvider.c_str(), config->FSRFGProvider.value_or("").c_str()) != 0;
+
+    if (state.fgSettingsChanged)
+    {
+        ImGui::Spacing();
+        ImGui::TextColored(StatusError(), "Save Settings and restart to apply the changes");
+        ImGui::Spacing();
+    }
+
+    // The switch happens on a generated frame, it waits while the game has FG off
+    if (nvngxSwitchPending)
+    {
+        ImGui::Spacing();
+        ImGui::TextColored(StatusWarn(), FGGeneratedFrames(state).has_value()
+                                             ? "Switching FG backend..."
+                                             : "FG backend switches once frame generation runs");
+        ImGui::Spacing();
+    }
+
+    // One FG status for every input and output pair, Reprojection shows its own
+    if ((state.activeFgOutput != FGOutput::NoFG && state.activeFgOutput != FGOutput::Reprojection) ||
+        state.activeFgInput == FGInput::NvngxFG)
+    {
+        RenderFGStatus(state, config);
+    }
+
+    // XeFG input to XeFG output: the game's own XeFG, like Override DLSSG Ratio
+    if (XeFGInputs::Passthrough() && XeFGInputs::MaxInterpolations() >= 1)
+    {
+        ImGui::PushItemWidth(150.0f * menuResScale);
+        RenderRatioOverrideSlider("Override XeFG Ratio", config->FGXeFGOverrideInterpolationCount,
+                                  (int) XeFGInputs::MaxInterpolations());
+        ImGui::PopItemWidth();
+    }
+
+    const bool dlssgInputOrOutput = state.activeFgOutput == FGOutput::DLSSG || state.activeFgInput == FGInput::DLSSG;
+
+    // The Nvngx provider in use, or a pending one, can generate fewer frames than the game offers. Only the shown
+    // ratio is limited, Streamline gets the override limited too, so the saved one stays for a provider with more.
+    const int dlssgOverrideMax =
+        state.dlssgMfgMax.has_value() ? Nvngx_FG::limitToProvider(state.dlssgMfgMax.value()) : 0;
+
+    ImGui::BeginDisabled(state.dlssgGameDMFGSupported && config->FGDLSSGOverrideForceDMFG.value_or_default());
+    if (dlssgOverrideMax >= 1 && !dlssgInputOrOutput)
+    {
+        ImGui::PushItemWidth(150.0f * menuResScale);
+
+        if (RenderRatioOverrideSlider("Override DLSSG Ratio", config->FGDLSSGOverrideInterpolationCount,
+                                      dlssgOverrideMax))
+        {
+            LOG_DEBUG("DLSSG Interpolation Count set to: {}",
+                      config->FGDLSSGOverrideInterpolationCount.has_value()
+                          ? std::to_string(config->FGDLSSGOverrideInterpolationCount.value())
+                          : std::string("Default"));
+
+            StreamlineHooks::updateDlssgOptions();
         }
 
-        const bool nvngxFgChanged =
-            (replaceFgOutputWithNvngx || showNvngxFgDowndown) &&
-            (state.activeFgNvngx != config->FGNvngxReplacement.value_or_default() ||
-             (state.activeFgNvngx == FGNvngxReplacement::Custom && !isActiveCustomFg(state.activeFgNvngxCustom)));
-        // XeFG input to XeFG output runs without OptiScaler's FG output
-        auto configFgOutput = config->FGOutput.value_or_default();
+        ImGui::PopItemWidth();
+    }
 
-        if (config->FGInput.value_or_default() == FGInput::XeFG && configFgOutput == FGOutput::XeFG)
-            configFgOutput = FGOutput::NoFG;
+    ImGui::EndDisabled();
 
-        state.fgSettingsChanged =
-            state.activeFgOutput != configFgOutput || state.activeFgInput != config->FGInput.value_or_default() ||
-            nvngxFgChanged ||
-            _stricmp(state.activeFsrFgProvider.c_str(), config->FSRFGProvider.value_or("").c_str()) != 0;
+    if (state.dlssgGameDMFGSupported && !dlssgInputOrOutput)
+    {
+        ImGui::SameLine(0.0f, 16.0f);
 
-        if (state.fgSettingsChanged)
+        if (bool dynamicMFG = config->FGDLSSGOverrideForceDMFG.value_or_default();
+            ImGui::Checkbox("Force Dynamic MFG", &dynamicMFG))
         {
-            ImGui::Spacing();
-            ImGui::TextColored(StatusError(), "Save Settings and restart to apply the changes");
-            ImGui::Spacing();
+            config->FGDLSSGOverrideForceDMFG = dynamicMFG;
+            StreamlineHooks::updateDlssgOptions();
         }
 
-        // One FG status for every input and output pair, Reprojection shows its own
-        if ((state.activeFgOutput != FGOutput::NoFG && state.activeFgOutput != FGOutput::Reprojection) ||
-            state.activeFgInput == FGInput::NvngxFG)
+        ImGui::BeginDisabled(state.dlssgLastSetMode != sl::DLSSGMode::eDynamic);
+        static float fpsTarget = config->FGDLSSGFramerateTargetDMFG.value_or_default();
+        const float fpsSliderMax = (float) std::max(200, refreshRate);
+        ImGui::SliderFloat("DMFG FPS Target", &fpsTarget, 0, fpsSliderMax, "%.0f");
+
+        ShowTooltip("An active limit of 0 means auto-detect the display refresh rate");
+
+        if (ImGui::Button("Apply Target"))
         {
-            RenderFGStatus(state, config);
+            config->FGDLSSGFramerateTargetDMFG = fpsTarget;
+            StreamlineHooks::updateDlssgOptions();
         }
 
-        // XeFG input to XeFG output: the game's own XeFG, like Override DLSSG Ratio
-        if (XeFGInputs::Passthrough() && XeFGInputs::MaxInterpolations() >= 1)
+        ImGui::SameLine(0.0f, 16.0f);
+
+        if (ImGui::Button("Reset Target"))
         {
-            ImGui::PushItemWidth(150.0f * menuResScale);
-            RenderRatioOverrideSlider("Override XeFG Ratio", config->FGXeFGOverrideInterpolationCount,
-                                      (int) XeFGInputs::MaxInterpolations());
-            ImGui::PopItemWidth();
-        }
-
-        const bool dlssgInputOrOutput =
-            state.activeFgOutput == FGOutput::DLSSG || state.activeFgInput == FGInput::DLSSG;
-
-        ImGui::BeginDisabled(state.dlssgGameDMFGSupported && config->FGDLSSGOverrideForceDMFG.value_or_default());
-        if (state.dlssgMfgMax.has_value() && state.dlssgMfgMax.value() >= 1 && !dlssgInputOrOutput)
-        {
-            ImGui::PushItemWidth(150.0f * menuResScale);
-
-            if (RenderRatioOverrideSlider("Override DLSSG Ratio", config->FGDLSSGOverrideInterpolationCount,
-                                          state.dlssgMfgMax.value()))
-            {
-                LOG_DEBUG("DLSSG Interpolation Count set to: {}",
-                          config->FGDLSSGOverrideInterpolationCount.has_value()
-                              ? std::to_string(config->FGDLSSGOverrideInterpolationCount.value())
-                              : std::string("Default"));
-
-                StreamlineHooks::updateDlssgOptions();
-            }
-
-            ImGui::PopItemWidth();
+            fpsTarget = 0.0f;
+            config->FGDLSSGFramerateTargetDMFG.reset();
         }
 
         ImGui::EndDisabled();
+    }
 
-        if (state.dlssgGameDMFGSupported && !dlssgInputOrOutput)
+    auto fgOutput = state.CurrentFG();
+    if (state.activeFgOutput != FGOutput::NoFG && state.activeFgInput != FGInput::NoFG &&
+        state.activeFgInput != FGInput::NvngxFG && fgOutput)
+    {
+        // Reprojection has its own "Show static elements" for the same compare
+        if (state.activeFgOutput != FGOutput::Reprojection)
         {
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (bool dynamicMFG = config->FGDLSSGOverrideForceDMFG.value_or_default();
-                ImGui::Checkbox("Force Dynamic MFG", &dynamicMFG))
-            {
-                config->FGDLSSGOverrideForceDMFG = dynamicMFG;
-                StreamlineHooks::updateDlssgOptions();
-            }
-
-            ImGui::BeginDisabled(state.dlssgLastSetMode != sl::DLSSGMode::eDynamic);
-            static float fpsTarget = config->FGDLSSGFramerateTargetDMFG.value_or_default();
-            const float fpsSliderMax = (float) std::max(200, refreshRate);
-            ImGui::SliderFloat("DMFG FPS Target", &fpsTarget, 0, fpsSliderMax, "%.0f");
-
-            ShowTooltip("An active limit of 0 means auto-detect the display refresh rate");
-
-            if (ImGui::Button("Apply Target"))
-            {
-                config->FGDLSSGFramerateTargetDMFG = fpsTarget;
-                StreamlineHooks::updateDlssgOptions();
-            }
-
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (ImGui::Button("Reset Target"))
-            {
-                fpsTarget = 0.0f;
-                config->FGDLSSGFramerateTargetDMFG.reset();
-            }
-
-            ImGui::EndDisabled();
+            ImGui::Checkbox("Show Detected UI", &state.fgHudlessCompare);
+            ShowTooltip("Needs HUDless texture to compare with final image.\n"
+                        "UI elements and ONLY UI elements should have a pink tint!");
         }
 
-        auto fgOutput = state.CurrentFG();
-        if (state.activeFgOutput != FGOutput::NoFG && state.activeFgInput != FGInput::NoFG &&
-            state.activeFgInput != FGInput::NvngxFG && fgOutput)
+        const auto isUsingUIAny = fgOutput->IsUsingUIAny();
+
+        ImGui::BeginDisabled(!isUsingUIAny);
+
+        if (bool drawUIOverFG = config->FGDrawUIOverFG.value_or_default();
+            ImGui::Checkbox("Draw UI over", &drawUIOverFG))
         {
-            // Reprojection has its own "Show static elements" for the same compare
-            if (state.activeFgOutput != FGOutput::Reprojection)
-            {
-                ImGui::Checkbox("Show Detected UI", &state.fgHudlessCompare);
-                ShowTooltip("Needs HUDless texture to compare with final image.\n"
-                            "UI elements and ONLY UI elements should have a pink tint!");
-            }
-
-            const auto isUsingUIAny = fgOutput->IsUsingUIAny();
-
-            ImGui::BeginDisabled(!isUsingUIAny);
-
-            if (bool drawUIOverFG = config->FGDrawUIOverFG.value_or_default();
-                ImGui::Checkbox("Draw UI over", &drawUIOverFG))
-            {
-                config->FGDrawUIOverFG = drawUIOverFG;
-            }
-            ShowTooltip("Draws UI resource over the final image\n"
-                        "If no UI visible, enable this!");
-
-            ImGui::EndDisabled();
-
-            ImGui::SameLine(0.0f, 16.0f);
-
-            ImGui::BeginDisabled(!isUsingUIAny || !config->FGDrawUIOverFG.value_or_default());
-
-            if (bool uiPremultipliedAlpha = config->FGUIPremultipliedAlpha.value_or_default();
-                ImGui::Checkbox("UI Premult. alpha", &uiPremultipliedAlpha))
-            {
-                config->FGUIPremultipliedAlpha = uiPremultipliedAlpha;
-            }
-            ShowTooltip("If UI is too bright, disable this option");
-
-            ImGui::EndDisabled();
+            config->FGDrawUIOverFG = drawUIOverFG;
         }
+        ShowTooltip("Draws UI resource over the final image\n"
+                    "If no UI visible, enable this!");
 
-        // Inputs where the game tags its own HUDless and UI for Opti's FG output
-        const bool gameInput = state.activeFgInput == FGInput::DLSSG || state.activeFgInput == FGInput::FSRFG ||
-                               state.activeFgInput == FGInput::FSRFG30 || state.activeFgInput == FGInput::XeFG;
-        // The game calls the Nvngx replacement directly, there's no Opti FG output
-        const bool nvngxInput = state.activeFgInput == FGInput::NvngxFG;
-        const bool outputSettings = fgOutput != nullptr && state.activeFgInput != FGInput::NoFG;
-        // FSR FG output and every Nvngx replacement run the HUD cutoff
-        const bool showHudCutoff =
-            nvngxInput || state.activeFgNvngx != FGNvngxReplacement::None || state.activeFgOutput == FGOutput::FSRFG;
+        ImGui::EndDisabled();
 
-        if (outputSettings || nvngxInput || showHudCutoff)
+        ImGui::SameLine(0.0f, 16.0f);
+
+        ImGui::BeginDisabled(!isUsingUIAny || !config->FGDrawUIOverFG.value_or_default());
+
+        if (bool uiPremultipliedAlpha = config->FGUIPremultipliedAlpha.value_or_default();
+            ImGui::Checkbox("UI Premult. alpha", &uiPremultipliedAlpha))
         {
-            if (auto ch = ScopedCollapsingHeader("Advanced FG Settings"); ch.IsHeaderOpen())
-            {
-                ScopedIndent indent {};
-                ImGui::Spacing();
+            config->FGUIPremultipliedAlpha = uiPremultipliedAlpha;
+        }
+        ShowTooltip("If UI is too bright, disable this option");
 
-                if ((outputSettings && gameInput) || nvngxInput)
+        ImGui::EndDisabled();
+    }
+
+    RenderFGOverlap(state, config, menuResScale);
+
+    // Inputs where the game tags its own HUDless and UI for Opti's FG output
+    const bool gameInput = state.activeFgInput == FGInput::DLSSG || state.activeFgInput == FGInput::FSRFG ||
+                           state.activeFgInput == FGInput::FSRFG30 || state.activeFgInput == FGInput::XeFG;
+    // The game calls the Nvngx replacement directly, there's no Opti FG output
+    const bool nvngxInput = state.activeFgInput == FGInput::NvngxFG;
+    const bool outputSettings = fgOutput != nullptr && state.activeFgInput != FGInput::NoFG;
+    // FSR FG output and every Nvngx replacement run the HUD cutoff
+    const bool showHudCutoff =
+        nvngxInput || state.activeFgNvngx != FGNvngxReplacement::None || state.activeFgOutput == FGOutput::FSRFG;
+
+    if (outputSettings || nvngxInput || showHudCutoff)
+    {
+        if (auto ch = ScopedCollapsingHeader("Advanced FG Settings"); ch.IsHeaderOpen())
+        {
+            ScopedIndent indent {};
+            ImGui::Spacing();
+
+            if ((outputSettings && gameInput) || nvngxInput)
+            {
+                // With Nvngx as input there's no Opti FG output to tell if the game sends these
+                bool disableUI = config->FGDisableUI.value_or_default();
+                ImGui::BeginDisabled(!nvngxInput && !fgOutput->IsUsingUIAny() && !disableUI);
+
+                if (ImGui::Checkbox("Disable UI texture", &disableUI))
                 {
+                    config->FGDisableUI = disableUI;
+
                     if (!nvngxInput)
-                    {
-                        bool disableUI = config->FGDisableUI.value_or_default();
-                        ImGui::BeginDisabled(!fgOutput->IsUsingUIAny() && !disableUI);
+                        fgOutput->UpdateTarget();
+                }
 
-                        if (ImGui::Checkbox("Disable UI texture", &disableUI))
+                ShowTooltip(nvngxInput ? "For when the game sends a UI texture, but you want to disable it\n"
+                                         "Might help when parts of generated frames look frozen"
+                                       : "For when the game sends a UI texture, but you want to disable it\n"
+                                         "Greyed out while the game doesn't send one");
+
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 16.0f);
+
+                bool disableHudless = config->FGDisableHudless.value_or_default();
+                ImGui::BeginDisabled(!nvngxInput && !fgOutput->IsUsingHudlessAny() && !disableHudless);
+
+                if (ImGui::Checkbox("Disable HUDless", &disableHudless))
+                    config->FGDisableHudless = disableHudless;
+
+                ShowTooltip(nvngxInput ? "For when the game sends HUDless, but you want to disable it\n"
+                                         "Might be required for some sets of DispatchFlags"
+                                       : "For when the game sends HUDless, but you want to disable it\n"
+                                         "Greyed out while the game doesn't send one");
+
+                ImGui::EndDisabled();
+            }
+
+            if (outputSettings && gameInput)
+            {
+                // Read by the Streamline and FSR FG inputs
+                const bool validNowInput = state.activeFgInput != FGInput::XeFG;
+
+                if (validNowInput)
+                {
+                    bool depthValidNow = config->FGDepthValidNow.value_or_default();
+                    if (ImGui::Checkbox("Depth as ValidNow", &depthValidNow))
+                        config->FGDepthValidNow = depthValidNow;
+
+                    ShowTooltip("Will use more VRAM, but Uniscaler needs this\n"
+                                "Maybe some other games might need too");
+
+                    ImGui::SameLine(0.0f, 16.0f);
+
+                    bool velocityValidNow = config->FGVelocityValidNow.value_or_default();
+                    if (ImGui::Checkbox("Velocity as ValidNow", &velocityValidNow))
+                        config->FGVelocityValidNow = velocityValidNow;
+
+                    ShowTooltip("Will use more VRAM, but Uniscaler needs this\n"
+                                "Maybe some other games might need too");
+
+                    bool hudlessValidNow = config->FGHudlessValidNow.value_or_default();
+                    if (ImGui::Checkbox("HUDless as ValidNow", &hudlessValidNow))
+                        config->FGHudlessValidNow = hudlessValidNow;
+
+                    ShowTooltip("Will use more VRAM, but some games might need this");
+
+                    ImGui::SameLine(0.0f, 16.0f);
+                }
+
+                bool firstHudless = config->FGOnlyAcceptFirstHudless.value_or_default();
+                if (ImGui::Checkbox("Accept First HUDless", &firstHudless))
+                    config->FGOnlyAcceptFirstHudless = firstHudless;
+
+                ShowTooltip("If source tags more than one HUDless, only use the first one");
+
+                // FFX API inputs can tag HUDless at both config and dispatch
+                if (state.activeFgInput == FGInput::FSRFG)
+                {
+                    bool skipConfig = config->FSRFGSkipConfigForHudless.value_or_default();
+                    if (ImGui::Checkbox("Skip Config for HUDless", &skipConfig))
+                        config->FSRFGSkipConfigForHudless = skipConfig;
+
+                    ShowTooltip("Do not use HUDless set at ffxConfig");
+
+                    ImGui::SameLine(0.0f, 16.0f);
+
+                    bool skipDispatch = config->FSRFGSkipDispatchForHudless.value_or_default();
+                    if (ImGui::Checkbox("Skip Dispatch for HUDless", &skipDispatch))
+                        config->FSRFGSkipDispatchForHudless = skipDispatch;
+
+                    ShowTooltip("Do not use HUDless set at ffxDispatch");
+                }
+            }
+
+            if (nvngxInput)
+            {
+                // Issue mostly shows up on AMD on Windows on pre-RDNA3 in some non-UE games
+                // Hide to reduce confusion, config is still read
+                const auto activeNvngxFg = state.activeFgNvngx;
+                const bool isUnrealEngine = state.NVNGX_Engine == NVSDK_NGX_ENGINE_TYPE_UNREAL ||
+                                            state.gameQuirks & GameQuirk::ForceUnrealEngine;
+                const bool isDllProxyNvngxType = activeNvngxFg == FGNvngxReplacement::Nukems ||
+                                                 activeNvngxFg == FGNvngxReplacement::Arturs ||
+                                                 activeNvngxFg == FGNvngxReplacement::Custom;
+
+                if (state.swapchainApi == DX12 && isDllProxyNvngxType && !primaryGpu.dlssCapable &&
+                    primaryGpu.fsr4Support == FSR4Support::None && !primaryGpu.d3d12IsVkd3dProton && !isUnrealEngine)
+                {
+                    if (bool makeDepthCopy = config->NvngxFGMakeDepthCopy.value_or_default();
+                        ImGui::Checkbox("Fix broken visuals", &makeDepthCopy))
+                    {
+                        config->NvngxFGMakeDepthCopy = makeDepthCopy;
+                    }
+                    ShowTooltip("Makes a copy of the depth buffer\nCan fix broken visuals in some games on AMD "
+                                "GPUs under Windows\nCan cause stutters, so best to use only when necessary");
+                }
+            }
+
+            if (outputSettings)
+            {
+                if (bool skipReset = config->FGSkipReset.value_or_default(); ImGui::Checkbox("Skip Reset", &skipReset))
+                {
+                    config->FGSkipReset = skipReset;
+                }
+
+                ShowTooltip("Don't use reset signals from FG Inputs");
+
+                ImGui::PushItemWidth(80.0f * menuResScale);
+
+                auto frameAhead = config->FGAllowedFrameAhead.value_or_default();
+                if (ImGui::InputInt("Frame Ahead", &frameAhead, 1, 1) && frameAhead > 0 && frameAhead < 4)
+                {
+                    config->FGAllowedFrameAhead = frameAhead;
+                }
+
+                ShowTooltip("Number of frames the FG is allowed to be ahead of the game\n"
+                            "Might prevent FG on/off switching, but also might cause issues");
+
+                ImGui::PopItemWidth();
+
+                // Only FSR FG and XeFG take frame times
+                if (state.activeFgOutput == FGOutput::FSRFG || state.activeFgOutput == FGOutput::XeFG)
+                {
+                    ImGui::SameLine(0.0f, 16.0f);
+
+                    const char* ftSources[] = { "Input", "Opti", "Zero" };
+                    const char* ftSourceInfos[] = { "Uses frametimes provided by\nDLSSG or FSR-FG ",
+                                                    "Uses frametimes calculated by Opti",
+                                                    "Let XeFG to handle frametimes" };
+
+                    auto currentSet = (int) config->FTInput.value_or_default();
+                    auto currentSourceCount = state.activeFgOutput == FGOutput::XeFG ? 3 : 2;
+
+                    ImGui::PushItemWidth(95.0f * menuResScale);
+
+                    if (ImGui::BeginCombo("FT Input", ftSources[currentSet]))
+                    {
+                        for (size_t i = 0; i < currentSourceCount; i++)
                         {
-                            config->FGDisableUI = disableUI;
-                            fgOutput->UpdateTarget();
+                            if (ImGui::Selectable(ftSources[i], currentSet == i))
+                            {
+                                LOG_DEBUG("FTInput has changed {} -> {}", ftSources[currentSet], ftSources[i]);
+                                config->FTInput = (FrameTimeSource) i;
+                            }
+
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                ImGui::SetTooltip(ftSourceInfos[i]);
                         }
 
-                        ShowTooltip("For when the game sends a UI texture, but you want to disable it\n"
-                                    "Greyed out while the game doesn't send one");
-
-                        ImGui::EndDisabled();
-                        ImGui::SameLine(0.0f, 16.0f);
+                        ImGui::EndCombo();
                     }
-
-                    // With Nvngx as input there's no Opti FG output to tell if the game sends one
-                    bool disableHudless = config->FGDisableHudless.value_or_default();
-                    ImGui::BeginDisabled(!nvngxInput && !fgOutput->IsUsingHudlessAny() && !disableHudless);
-
-                    if (ImGui::Checkbox("Disable HUDless", &disableHudless))
-                        config->FGDisableHudless = disableHudless;
-
-                    ShowTooltip(nvngxInput ? "For when the game sends HUDless, but you want to disable it\n"
-                                             "Might be required for some sets of DispatchFlags"
-                                           : "For when the game sends HUDless, but you want to disable it\n"
-                                             "Greyed out while the game doesn't send one");
-
-                    ImGui::EndDisabled();
-                }
-
-                if (outputSettings && gameInput)
-                {
-                    // Read by the Streamline and FSR FG inputs
-                    const bool validNowInput = state.activeFgInput != FGInput::XeFG;
-
-                    if (validNowInput)
-                    {
-                        bool depthValidNow = config->FGDepthValidNow.value_or_default();
-                        if (ImGui::Checkbox("Depth as ValidNow", &depthValidNow))
-                            config->FGDepthValidNow = depthValidNow;
-
-                        ShowTooltip("Will use more VRAM, but Uniscaler needs this\n"
-                                    "Maybe some other games might need too");
-
-                        ImGui::SameLine(0.0f, 16.0f);
-
-                        bool velocityValidNow = config->FGVelocityValidNow.value_or_default();
-                        if (ImGui::Checkbox("Velocity as ValidNow", &velocityValidNow))
-                            config->FGVelocityValidNow = velocityValidNow;
-
-                        ShowTooltip("Will use more VRAM, but Uniscaler needs this\n"
-                                    "Maybe some other games might need too");
-
-                        bool hudlessValidNow = config->FGHudlessValidNow.value_or_default();
-                        if (ImGui::Checkbox("HUDless as ValidNow", &hudlessValidNow))
-                            config->FGHudlessValidNow = hudlessValidNow;
-
-                        ShowTooltip("Will use more VRAM, but some games might need this");
-
-                        ImGui::SameLine(0.0f, 16.0f);
-                    }
-
-                    bool firstHudless = config->FGOnlyAcceptFirstHudless.value_or_default();
-                    if (ImGui::Checkbox("Accept First HUDless", &firstHudless))
-                        config->FGOnlyAcceptFirstHudless = firstHudless;
-
-                    ShowTooltip("If source tags more than one HUDless, only use the first one");
-
-                    // FFX API inputs can tag HUDless at both config and dispatch
-                    if (state.activeFgInput == FGInput::FSRFG)
-                    {
-                        bool skipConfig = config->FSRFGSkipConfigForHudless.value_or_default();
-                        if (ImGui::Checkbox("Skip Config for HUDless", &skipConfig))
-                            config->FSRFGSkipConfigForHudless = skipConfig;
-
-                        ShowTooltip("Do not use HUDless set at ffxConfig");
-
-                        ImGui::SameLine(0.0f, 16.0f);
-
-                        bool skipDispatch = config->FSRFGSkipDispatchForHudless.value_or_default();
-                        if (ImGui::Checkbox("Skip Dispatch for HUDless", &skipDispatch))
-                            config->FSRFGSkipDispatchForHudless = skipDispatch;
-
-                        ShowTooltip("Do not use HUDless set at ffxDispatch");
-                    }
-                }
-
-                if (nvngxInput)
-                {
-                    // Issue mostly shows up on AMD on Windows on pre-RDNA3 in some non-UE games
-                    // Hide to reduce confusion, config is still read
-                    const auto activeNvngxFg = state.activeFgNvngx;
-                    const bool isUnrealEngine = state.NVNGX_Engine == NVSDK_NGX_ENGINE_TYPE_UNREAL ||
-                                                state.gameQuirks & GameQuirk::ForceUnrealEngine;
-                    const bool isDllProxyNvngxType = activeNvngxFg == FGNvngxReplacement::Nukems ||
-                                                     activeNvngxFg == FGNvngxReplacement::Arturs ||
-                                                     activeNvngxFg == FGNvngxReplacement::Custom;
-
-                    if (state.swapchainApi == DX12 && isDllProxyNvngxType && !primaryGpu.dlssCapable &&
-                        primaryGpu.fsr4Support == FSR4Support::None && !primaryGpu.d3d12IsVkd3dProton &&
-                        !isUnrealEngine)
-                    {
-                        if (bool makeDepthCopy = config->NvngxFGMakeDepthCopy.value_or_default();
-                            ImGui::Checkbox("Fix broken visuals", &makeDepthCopy))
-                        {
-                            config->NvngxFGMakeDepthCopy = makeDepthCopy;
-                        }
-                        ShowTooltip("Makes a copy of the depth buffer\nCan fix broken visuals in some games on AMD "
-                                    "GPUs under Windows\nCan cause stutters, so best to use only when necessary");
-                    }
-                }
-
-                if (outputSettings)
-                {
-                    if (bool skipReset = config->FGSkipReset.value_or_default();
-                        ImGui::Checkbox("Skip Reset", &skipReset))
-                    {
-                        config->FGSkipReset = skipReset;
-                    }
-
-                    ShowTooltip("Don't use reset signals from FG Inputs");
-
-                    ImGui::PushItemWidth(80.0f * menuResScale);
-
-                    auto frameAhead = config->FGAllowedFrameAhead.value_or_default();
-                    if (ImGui::InputInt("Frame Ahead", &frameAhead, 1, 1) && frameAhead > 0 && frameAhead < 4)
-                    {
-                        config->FGAllowedFrameAhead = frameAhead;
-                    }
-
-                    ShowTooltip("Number of frames the FG is allowed to be ahead of the game\n"
-                                "Might prevent FG on/off switching, but also might cause issues");
 
                     ImGui::PopItemWidth();
 
-                    // Only FSR FG and XeFG take frame times
-                    if (state.activeFgOutput == FGOutput::FSRFG || state.activeFgOutput == FGOutput::XeFG)
-                    {
-                        ImGui::SameLine(0.0f, 16.0f);
-
-                        const char* ftSources[] = { "Input", "Opti", "Zero" };
-                        const char* ftSourceInfos[] = { "Uses frametimes provided by\nDLSSG or FSR-FG ",
-                                                        "Uses frametimes calculated by Opti",
-                                                        "Let XeFG to handle frametimes" };
-
-                        auto currentSet = (int) config->FTInput.value_or_default();
-                        auto currentSourceCount = state.activeFgOutput == FGOutput::XeFG ? 3 : 2;
-
-                        ImGui::PushItemWidth(95.0f * menuResScale);
-
-                        if (ImGui::BeginCombo("FT Input", ftSources[currentSet]))
-                        {
-                            for (size_t i = 0; i < currentSourceCount; i++)
-                            {
-                                if (ImGui::Selectable(ftSources[i], currentSet == i))
-                                {
-                                    LOG_DEBUG("FTInput has changed {} -> {}", ftSources[currentSet], ftSources[i]);
-                                    config->FTInput = (FrameTimeSource) i;
-                                }
-
-                                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                                    ImGui::SetTooltip(ftSourceInfos[i]);
-                            }
-
-                            ImGui::EndCombo();
-                        }
-
-                        ImGui::PopItemWidth();
-
-                        ShowTooltip("Select source for frametime\n"
-                                    "Might help frame pacing and stutter issues");
-                    }
+                    ShowTooltip("Select source for frametime\n"
+                                "Might help frame pacing and stutter issues");
                 }
+            }
 
-                if (showHudCutoff)
-                {
-                    float fgHudCutoff = config->FGHudCutoff.value_or_default();
-                    if (ImGui::SliderFloat("Hud Cutoff", &fgHudCutoff, 0.00f, 1.0f, "%.2f"))
-                        config->FGHudCutoff = fgHudCutoff;
+            if (showHudCutoff)
+            {
+                float fgHudCutoff = config->FGHudCutoff.value_or_default();
+                if (ImGui::SliderFloat("Hud Cutoff", &fgHudCutoff, 0.00f, 1.0f, "%.2f"))
+                    config->FGHudCutoff = fgHudCutoff;
 
-                    ShowTooltip(nvngxInput ? "Cutoffs transparency from UI to help with interpolation\n0.0 is auto"
-                                           : "Cutoffs transparency from UI to help with interpolation\n"
-                                             "You can use Show Detected UI to see the difference\n0.0 is auto");
-                }
+                ShowTooltip(nvngxInput ? "Cutoffs transparency from UI to help with interpolation\n0.0 is auto"
+                                       : "Cutoffs transparency from UI to help with interpolation\n"
+                                         "You can use Show Detected UI to see the difference\n0.0 is auto");
             }
         }
     }
@@ -5438,7 +5744,7 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
 // Replaces the Active checkbox + MFG combo of FG outputs with a single slider
 // maxInterpolationCount of 0 means the output doesn't generate frames, "On" is shown instead of "2X"
 void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, int maxInterpolationCount,
-                                    CustomOptional<int>* countConfig, const char* tooltip)
+                                    CustomOptional<int>* countConfig, const char* tooltip, bool liveCountChange)
 {
     auto& state = ctx.state;
     auto config = ctx.config;
@@ -5491,7 +5797,7 @@ void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, i
 
     ImGui::PushItemWidth(150.0f * ctx.menuResScale);
 
-    if (RenderStepSlider(label, index, (int) modes.size(), stepName) && modes[index] != current)
+    if (ModernTheme::StepSlider(label, index, (int) modes.size(), stepName) && modes[index] != current)
     {
         const int mode = modes[index];
         fgHotkeyLeftDefault = false;
@@ -5510,7 +5816,8 @@ void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, i
 
         LOG_DEBUG("FG mode set to: {}", modeName(mode));
 
-        if (config->IsFGEnabled())
+        // Between two counts the output can take the new one without a restart
+        if (config->IsFGEnabled() && !(liveCountChange && current > 0 && mode > 0))
             state.fgChanged = true;
     }
 
@@ -5796,8 +6103,8 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
     // XeFG controls
     if (ScopedCard::Shows("fg_xefg") && state.activeFgOutput == FGOutput::XeFG &&
-        state.activeFgInput != FGInput::NoFG && state.activeFgInput != FGInput::ForceXeLL &&
-        state.currentFGSwapchain != nullptr && XeFGProxy::InitXeFG() && fgOutput)
+        state.activeFgInput != FGInput::NoFG && state.currentFGSwapchain != nullptr && XeFGProxy::InitXeFG() &&
+        fgOutput)
     {
         ScopedCard card { "XeFG Settings" };
 
@@ -6060,8 +6367,13 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             }
         }
 
+        // Restarting Vulkan FG for a count change could leave custom providers (XeFG) without frame generation
+        const bool liveCountChange = state.currentVkFG != nullptr && dlssg == state.currentVkFG &&
+                                     state.activeFgNvngx == FGNvngxReplacement::Custom && dlssg->IsActive() &&
+                                     !dlssg->IsPaused() && !config->FGDLSSGForceDMFG.value_or_default();
+
         RenderFGModeSlider(ctx, "Frame Gen##dlssg", dlssg->GetMaxInterpolationCount(),
-                           &config->FGDLSSGInterpolationCount);
+                           &config->FGDLSSGInterpolationCount, nullptr, liveCountChange);
 
         if (dlssg->GetMaxInterpolationCount() > 1)
         {
@@ -6119,9 +6431,80 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 
         auto flipMeter = dynamic_cast<FlipMeterFG_Dx12*>(state.CurrentFG());
         auto swapChain = flipMeter != nullptr ? flipMeter->SwapChain() : nullptr;
+        auto flipMeterVk = dynamic_cast<FlipMeterFG_Vk*>(state.CurrentFG());
 
-        RenderFGModeSlider(ctx, "Frame Gen##flipmeter", flipMeter != nullptr ? flipMeter->MaxInterpolationCount() : 1,
-                           &config->FGFlipMeterInterpolationCount);
+        float targetFps = config->FGFlipMeterTargetFps.value_or_default();
+        const bool constantSupported = Nvngx_FG::supportsInterpolationTime() && flipMeterVk == nullptr;
+
+        const int maxCount = flipMeter != nullptr     ? flipMeter->MaxInterpolationCount()
+                             : flipMeterVk != nullptr ? flipMeterVk->MaxInterpolationCount()
+                                                      : 1;
+
+        ImGui::BeginDisabled(targetFps > 0.0f && constantSupported);
+        RenderFGModeSlider(ctx, "Frame Gen##flipmeter", maxCount, &config->FGFlipMeterInterpolationCount);
+        ImGui::EndDisabled();
+
+        ImGui::BeginDisabled(!constantSupported);
+
+        if (ImGui::SliderFloat("Constant FPS##flipmeter", &targetFps, 0.0f, 480.0f, targetFps > 0.0f ? "%.0f" : "Off"))
+        {
+            config->FGFlipMeterTargetFps = std::max(targetFps, 0.0f);
+        }
+
+        ImGui::EndDisabled();
+
+        ShowTooltip("Fixed output frame rate: frame generation adds as many frames\n"
+                    "as needed, also while the game's frame rate changes.\n"
+                    "Works best with DLSS Enabler as the FG replacement.\n"
+                    "Needs VRR, set it a bit below the display's refresh rate.\n"
+                    "Replaces the Frame Gen multiplier while on.");
+
+        if (flipMeterVk != nullptr)
+        {
+            const auto status = flipMeterVk->GetStatus();
+
+            if (!status.supported)
+            {
+                ImGui::TextColored(StatusError(), "The Vulkan driver has no frame pacing");
+            }
+            else if (status.metering && status.markResult != VK_SUCCESS)
+            {
+                ImGui::TextColored(StatusError(), "Driver pacing: the driver doesn't pace the presents (%d)",
+                                   (int) status.markResult);
+            }
+            else if (status.metering)
+            {
+                ImGui::TextColored(StatusOk(), "Driver pacing: %s",
+                                   status.mode == AmdExtFlipMeterMode_FrameIndex ? "frame index mode"
+                                                                                 : "adaptive mode");
+            }
+            else if (status.generatedFrames != 0)
+            {
+                ImGui::TextColored(StatusError(), "Driver pacing: off, only the game's frames are shown");
+            }
+
+            if (!status.coversOutput)
+                ImGui::TextColored(StatusError(), "Needs a window covering the whole display");
+
+            if (!status.presentModePaced)
+            {
+                ImGui::TextColored(StatusWarn(), "V-Sync is on, the display paces the frames instead of the driver");
+                ShowTooltip("The swapchain's present mode is FIFO, turn V-Sync off in the game");
+            }
+
+            if (status.configResult != VK_SUCCESS)
+            {
+                ImGui::TextColored(StatusError(), "The driver rejected the config: %d, status %u",
+                                   (int) status.configResult, status.configStatus);
+            }
+
+            if (status.supported && (int) status.maxGeneratedFrames < FlipMeterFG_Dx12::ProviderMaxInterpolationCount())
+            {
+                ImGui::TextColored(StatusWarn(),
+                                   "The driver allows up to %uX, see the DX12 output for the registry file",
+                                   status.maxGeneratedFrames + 1);
+            }
+        }
 
         if (swapChain != nullptr)
         {
@@ -6154,10 +6537,27 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                     ImGui::TextWrapped("The driver has no pacing config for the swapchain.");
                     break;
 
+                case AmdExtFlipMeterStatus_NotAvailable:
+                    ImGui::TextWrapped("The driver refuses to pace the flips. When this stays, VSync is likely forced "
+                                       "in the driver.");
+                    ShowTooltip("Status 11: the window is fine but the flips aren't eligible. The driver doesn't\n"
+                                "pace flips it VSyncs itself unless Gmx_DriverFramePacingSupportedModes has bit 0x20.\n"
+                                "Also what it reports right after a config change, before the first flip.");
+                    break;
+
                 default:
                     ImGui::TextWrapped("The driver hasn't reported on the flips yet.");
                     break;
                 }
+            }
+            else if (targetFps > 0.0f && constantSupported)
+            {
+                ImGui::TextColored(StatusOk(), "Constant %.0f FPS, paced by %s", targetFps,
+                                   status.metering ? "the driver" : "OptiScaler");
+
+                ImGui::Text("Latency: %.1f ms", status.latencyMs);
+                ShowTooltip("Time from when the game started a frame until it's shown.\n"
+                            "Rises after a hitch and comes back down within seconds.");
             }
             else if (status.metering)
             {
@@ -6222,24 +6622,40 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         }
     }
 
-    if (auto reprojectionOutput = state.CurrentFG();
-        ScopedCard::Shows("fg_reprojection") && reprojectionOutput && reprojectionOutput->HasReprojection())
+    // The Reprojection FG output, or the reprojection over the frames of an Nvngx FG replacement
+    auto reprojectionOutput = state.CurrentFG();
+    const bool outputReprojection = reprojectionOutput && reprojectionOutput->HasReprojection();
+
+    if (ScopedCard::Shows("fg_reprojection") && (outputReprojection || NvngxReprojection_Dx12::Available()))
     {
         ScopedCard card { "Reprojection Settings" };
 
-        if (reprojectionOutput->IsActive() && reprojectionOutput->IsReprojectionActive())
+        const auto activeReproject =
+            outputReprojection ? reprojectionOutput->GetReproject() : NvngxReprojection_Dx12::GetReproject();
+        const auto activeMode = activeReproject ? activeReproject->ActiveMode() : ReprojectionMode::Mouse;
+        const bool running = outputReprojection ? reprojectionOutput->IsActive() : NvngxReprojection_Dx12::IsRunning();
+        const bool following = outputReprojection ? reprojectionOutput->IsReprojectionActive()
+                                                  : NvngxReprojection_Dx12::IsReprojectionActive();
+        const uint64_t sinceSimNs = outputReprojection ? reprojectionOutput->GetLastTimeSinceSimStartNs()
+                                                       : NvngxReprojection_Dx12::TimeSinceSimStartNs();
+
+        if (running && following)
         {
-            ImGui::Text("Updated camera rotation by: %.1fms",
-                        (float) reprojectionOutput->GetLastTimeSinceSimStartNs() / 1'000'000.f);
+            if (activeMode == ReprojectionMode::CameraRotation || activeMode == ReprojectionMode::CameraTranslation)
+                ImGui::Text("Following the game camera");
+            else
+                ImGui::Text("Following the mouse, updated by: %.1fms", (float) sinceSimNs / 1'000'000.f);
         }
-        else if (reprojectionOutput->IsActive() && reprojectionOutput->GetReproject() &&
-                 reprojectionOutput->GetReproject()->IsBypassed())
+        else if (running && activeReproject && activeReproject->IsBypassed())
         {
-            ImGui::TextColored(StatusWarn(), "Paused, 3rd person detected");
+            if (config->ReprojectionSourceMode.value_or_default() == ReprojectionSource::Mouse)
+                ImGui::TextColored(StatusWarn(), "Paused, third person detected");
+            else
+                ImGui::TextColored(StatusWarn(), "Paused, the game camera doesn't come in time");
         }
         else
         {
-            ImGui::TextDisabled("Not updating camera rotation");
+            ImGui::TextDisabled("Not active");
         }
 
         if (state.activeFgOutput == FGOutput::Reprojection)
@@ -6254,25 +6670,50 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 config->FGReprojectionEnabled = reprojectionActive;
                 LOG_DEBUG("Reprojection enabled: {}", reprojectionActive);
             }
-            ShowTooltip("Enable reprojection");
+            ShowTooltip("Enable reprojection\n\n"
+                        "Also moves the generated frames.\n"
+                        "Needs a game that gives a hudless image");
         }
-
-        ImGui::SameLine();
-
-        ImGui::Checkbox("Show static elements", &state.fgHudlessCompare);
-        ShowTooltip("For fine tuning the depth cutoff\n"
-                    "Shows UI and depth cutoff areas\n"
-                    "Adjust depth cutoff so that only stuff like your gun and hands are marked");
 
         ImGui::Spacing();
 
+        const auto reproject = activeReproject;
+
+        // clang-format off
+        static std::vector<MenuOption<ReprojectionSource>> sources = {
+            { ReprojectionSource::Auto, "Auto", "Mouse in first person, game camera in third person" },
+            { ReprojectionSource::Mouse, "Mouse", "Lowest latency\nMouse only, pauses in third person" },
+            { ReprojectionSource::Camera, "Game camera",
+              "Works with controllers and in third person\nLowers latency less than Mouse\nNot available in every game" }
+        };
+        // clang-format on
+
+        // need to have a value before combo
+        if (!config->ReprojectionSourceMode.has_value())
+            config->ReprojectionSourceMode = config->ReprojectionSourceMode.value_or_default();
+
+        PopulateCombo("Follow", config->ReprojectionSourceMode, sources);
+        ShowTooltip("What the image on screen keeps up with.\n\n"
+                    "Mouse reacts the fastest, but only to the mouse\n"
+                    "and only in first person.\n\n"
+                    "Game camera also works with controllers and in third person,\n"
+                    "but is expected to lower the latency less than Mouse.\n"
+                    "It pauses in games that don't share their camera early enough.\n\n"
+                    "Auto picks between the two as you play");
+
         // clang-format off
         static std::vector<MenuOption<ReprojectionFill>> fillModes = {
+            { ReprojectionFill::Image, "Unmoved image" },
             { ReprojectionFill::SoftEdge, "Soft edge" },
             { ReprojectionFill::StrechEdge, "Strech edge" },
-            { ReprojectionFill::Dithering, "Dithering" },
-            { ReprojectionFill::Noise, "Noise" },
             { ReprojectionFill::Debug, "Debug" }
+        };
+
+        static std::vector<MenuOption<ReprojectionBlend>> edgeBlends = {
+            { ReprojectionBlend::Dithering, "Dithering" },
+            { ReprojectionBlend::Noise, "Noise" },
+            { ReprojectionBlend::Crossfade, "Crossfade" },
+            { ReprojectionBlend::None, "None" }
         };
         // clang-format on
 
@@ -6280,122 +6721,255 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         if (!config->ReprojectionFillMode.has_value())
             config->ReprojectionFillMode = config->ReprojectionFillMode.value_or_default();
 
-        PopulateCombo("Edge fill mode", config->ReprojectionFillMode, fillModes);
-        ShowTooltip("Soft edge and strech fill the screen edges with the edge pixels,\n"
-                    "soft edge blurs them more the further out it goes\n"
-                    "Dither and noise use the unprojected image as fill\n"
-                    "and then some blending on the edges to fool the eye");
+        PopulateCombo("Edge fill", config->ReprojectionFillMode, fillModes);
+        ShowTooltip("What fills the gaps left by moving the image\n"
+                    "where nothing better is known.\n"
+                    "Pick the one that bothers you the least.\n"
+                    "Debug paints the filled areas in colors");
 
-        float cutoff = config->ReprojectionDepthCutoff.value_or_default();
-        if (ImGui::SliderFloat("Depth cutoff", &cutoff, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic))
-            config->ReprojectionDepthCutoff = cutoff;
-        ShowTooltip("Selects how many elements close to the camera\n"
-                    "should be shown over the reprojected image.\n"
-                    "This prevents your gun from being moved in weird ways.\n\n"
-                    "Use \"Show static elements\" to help you adjust it\n"
-                    "Unreal Engine games are usually around 0.10\n"
-                    "Cyberpunk is around 0.02");
+        if (!config->ReprojectionEdgeBlend.has_value())
+            config->ReprojectionEdgeBlend = config->ReprojectionEdgeBlend.value_or_default();
 
-        uint32_t cutoffExpandPx = config->ReprojectionCutoffExpand.value_or_default();
-        if (SliderUInt("Cutoff expand", &cutoffExpandPx, 0, 8))
-            config->ReprojectionCutoffExpand = cutoffExpandPx;
-        ShowTooltip("Expands the cutoff area by this many depth pixels\n"
-                    "Use only when you see an outline left by the cutoff process");
+        PopulateCombo("Edge blend", config->ReprojectionEdgeBlend, edgeBlends);
+        ShowTooltip("How the moved image, the fills from frame generation\n"
+                    "and from earlier frames, and the edge fill meet.\n"
+                    "None leaves a hard line between them");
 
-        if (bool lateLatch = config->ReprojectionLateLatch.value_or_default();
-            ImGui::Checkbox("Late latch mouse", &lateLatch))
+        if (auto ch = ScopedCollapsingHeader("Advanced Reprojection Settings"); ch.IsHeaderOpen())
         {
-            config->ReprojectionLateLatch = lateLatch;
-        }
-        ShowTooltip("Reads the mouse right when the GPU starts the reprojection\n"
-                    "instead of when the frame is presented on the CPU.\n"
-                    "Lowers latency, especially when GPU bound");
+            ScopedIndent indent {};
+            ImGui::Spacing();
 
-        if (bool directionCache = config->ReprojectionDirectionCache.value_or_default();
-            ImGui::Checkbox("Direction cache", &directionCache))
-        {
-            config->ReprojectionDirectionCache = directionCache;
-        }
-        ShowTooltip("Remembers what was around the camera in previous frames\n"
-                    "and uses it to fill the screen edges and the area under your hands.\n"
-                    "Edge fill mode is only used where the cache has nothing.\n"
-                    "Shown with a blue tint in debug mode");
+            const auto source = config->ReprojectionSourceMode.value_or_default();
 
-        const auto reproject = reprojectionOutput->GetReproject();
-        const bool hasMotionStats = reproject && reproject->HasMotionStats();
+            ImGui::SeparatorText("Hands and weapon");
 
-        bool parallaxAuto = config->ReprojectionParallaxAuto.value_or_default();
-        const float parallaxRowStart = ImGui::GetCursorPosX();
+            ImGui::Checkbox("Show static elements", &state.fgHudlessCompare);
+            ShowTooltip("Marks what is kept in place: the UI and everything\n"
+                        "closer than the depth cutoff");
 
-        if (ImGui::Checkbox("Auto##parallax", &parallaxAuto))
-            config->ReprojectionParallaxAuto = parallaxAuto;
-        ShowTooltip("Estimates the parallax scale from the game's motion vectors\n"
-                    "Needs some walking around, until then the cache only follows rotation");
+            float cutoff = config->ReprojectionDepthCutoff.value_or_default();
+            if (ImGui::SliderFloat("Depth cutoff", &cutoff, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic))
+                config->ReprojectionDepthCutoff = cutoff;
+            ShowTooltip("Things this close to the camera, like your hands and weapon,\n"
+                        "are kept in place instead of being moved with the world.\n"
+                        "Turn on \"Show static elements\" and adjust until\n"
+                        "only your hands and weapon are marked.\n\n"
+                        "Unreal Engine games are usually around 0.10\n"
+                        "Cyberpunk is around 0.02");
 
-        ImGui::SameLine();
+            uint32_t cutoffExpandPx = config->ReprojectionCutoffExpand.value_or_default();
+            if (SliderUInt("Cutoff expand", &cutoffExpandPx, 0, 8))
+                config->ReprojectionCutoffExpand = cutoffExpandPx;
+            ShowTooltip("Grows the kept area by a few pixels.\n"
+                        "Raise it when your hands or weapon leave an outline");
 
-        // The checkbox takes part of the row, the slider gets what is left so the label still fits
-        const float parallaxSliderWidth = ImGui::CalcItemWidth() - (ImGui::GetCursorPosX() - parallaxRowStart);
+            ImGui::SeparatorText("Filling the gaps");
 
-        if (parallaxAuto)
-        {
-            float estimate = reproject ? reproject->ParallaxScaleEstimate() : 0.0f;
-
-            ImGui::BeginDisabled();
-            ImGui::SetNextItemWidth(parallaxSliderWidth);
-            ImGui::SliderFloat("Cache parallax scale", &estimate, 0.0f, 10000.0f,
-                               estimate > 0.0f ? "%.1f"
-                                               : (hasMotionStats ? "Estimating..." : "No usable motion vectors"),
-                               ImGuiSliderFlags_Logarithmic);
-            ImGui::EndDisabled();
-        }
-        else
-        {
-            float parallaxScale = config->ReprojectionParallaxScale.value_or_default();
-            ImGui::SetNextItemWidth(parallaxSliderWidth);
-            if (ImGui::SliderFloat("Cache parallax scale", &parallaxScale, 0.0f, 10000.0f, "%.1f",
-                                   ImGuiSliderFlags_Logarithmic))
+            if (bool directionCache = config->ReprojectionDirectionCache.value_or_default();
+                ImGui::Checkbox("Remember surroundings", &directionCache))
             {
-                config->ReprojectionParallaxScale = parallaxScale;
+                config->ReprojectionDirectionCache = directionCache;
             }
-        }
-        ShowTooltip("Converts depth distances into the units of the camera position\n"
-                    "so the cache can follow the camera when you walk.\n"
-                    "0 = only follow rotation\n"
-                    "Wrong values make the cache fill wobble while walking\n"
-                    "Also used by the 3rd person detection\n"
-                    "Unreal Engine is usually around 1000");
+            ShowTooltip("Remembers what you have just looked at and uses it to fill\n"
+                        "the gaps. The edge fill mode is used for the rest");
 
-        if (bool thirdPersonDetection = config->ReprojectionThirdPersonDetection.value_or_default();
-            ImGui::Checkbox("Pause in 3rd person", &thirdPersonDetection))
-        {
-            config->ReprojectionThirdPersonDetection = thirdPersonDetection;
-        }
-        ShowTooltip("Reprojection would swing the character around with the camera,\n"
-                    "so it gets paused while something in the middle of the screen follows the camera.\n"
-                    "Uses the game's motion vectors and the cache parallax scale.\n"
-                    "Vehicle cockpits can count as 3rd person too.\n"
-                    "Disable to keep reprojection always active");
+            const bool hasMotionStats = reproject && reproject->HasMotionStats();
 
-        ImGui::SameLine();
+            bool parallaxAuto = config->ReprojectionParallaxAuto.value_or_default();
+            const float parallaxRowStart = ImGui::GetCursorPosX();
 
-        if (!hasMotionStats)
-        {
-            ImGui::TextDisabled("(no usable motion vectors)");
-        }
-        else if (reproject->ParallaxScale() <= 0.0f)
-        {
-            ImGui::TextDisabled("(needs the parallax scale)");
-        }
-        else if (reproject->ThirdPersonDetected())
-        {
-            ImGui::TextColored(StatusWarn(), "3rd person detected (%.2f, orbit %.2f)", reproject->ThirdPersonScore(),
-                               reproject->OrbitScore());
-        }
-        else
-        {
-            ImGui::TextDisabled("1st person (%.2f, orbit %.2f)", reproject->ThirdPersonScore(),
-                                reproject->OrbitScore());
+            if (ImGui::Checkbox("Auto##parallax", &parallaxAuto))
+                config->ReprojectionParallaxAuto = parallaxAuto;
+            ShowTooltip("Works the distance scale out on its own, needs some walking around first");
+
+            ImGui::SameLine();
+
+            // The checkbox takes part of the row, the slider gets what is left so the label still fits
+            const float parallaxSliderWidth = ImGui::CalcItemWidth() - (ImGui::GetCursorPosX() - parallaxRowStart);
+
+            if (parallaxAuto)
+            {
+                float estimate = reproject ? reproject->ParallaxScaleEstimate() : 0.0f;
+
+                ImGui::BeginDisabled();
+                ImGui::SetNextItemWidth(parallaxSliderWidth);
+                ImGui::SliderFloat("Distance scale", &estimate, 0.0f, 10000.0f,
+                                   estimate > 0.0f ? "%.1f" : (hasMotionStats ? "Working it out..." : "Not available"),
+                                   ImGuiSliderFlags_Logarithmic);
+                ImGui::EndDisabled();
+            }
+            else
+            {
+                float parallaxScale = config->ReprojectionParallaxScale.value_or_default();
+                ImGui::SetNextItemWidth(parallaxSliderWidth);
+                if (ImGui::SliderFloat("Distance scale", &parallaxScale, 0.0f, 10000.0f, "%.1f",
+                                       ImGuiSliderFlags_Logarithmic))
+                {
+                    config->ReprojectionParallaxScale = parallaxScale;
+                }
+            }
+            ShowTooltip("How far things are in the game's own units.\n"
+                        "Needed to keep up with walking, not just with turning.\n"
+                        "A wrong value makes the image wobble while you walk.\n"
+                        "Unreal Engine is usually around 1000");
+
+            ImGui::SeparatorText("Mouse");
+
+            ImGui::BeginDisabled(source == ReprojectionSource::Camera);
+
+            if (bool lateLatch = config->ReprojectionLateLatch.value_or_default();
+                ImGui::Checkbox("Read mouse as late as possible", &lateLatch))
+            {
+                config->ReprojectionLateLatch = lateLatch;
+            }
+            ShowTooltip("Lowers latency a bit more, most of all when the GPU is the limit");
+
+            if (bool thirdPersonDetection = config->ReprojectionThirdPersonDetection.value_or_default();
+                ImGui::Checkbox("Detect third person", &thirdPersonDetection))
+            {
+                config->ReprojectionThirdPersonDetection = thirdPersonDetection;
+            }
+            ShowTooltip("Following the mouse looks wrong in third person,\n"
+                        "the character would swing around with the camera.\n"
+                        "Disable to always follow the mouse");
+
+            if (reproject && config->ReprojectionThirdPersonDetection.value_or_default())
+            {
+                ImGui::SameLine();
+
+                switch (reproject->PersonState())
+                {
+                case persondetect::Person::Third:
+                    ImGui::TextDisabled("Sees: third person");
+                    break;
+                case persondetect::Person::First:
+                    ImGui::TextDisabled("Sees: first person");
+                    break;
+                default:
+                    ImGui::TextDisabled("Sees: not sure yet");
+                    break;
+                }
+                ShowTooltip("Needs some turning and walking around to make up its mind");
+            }
+
+            ImGui::EndDisabled();
+
+            ImGui::SeparatorText("Game camera");
+
+            ImGui::BeginDisabled(source == ReprojectionSource::Mouse);
+
+            // clang-format off
+            static std::vector<MenuOption<ReprojectionCameraTranslation>> translations = {
+                { ReprojectionCameraTranslation::Full, "Turning and moving", "Everything the camera does" },
+                { ReprojectionCameraTranslation::OrbitOnly, "Turning only, around the character",
+                  "Turning the camera around your character, but not walking" },
+                { ReprojectionCameraTranslation::None, "Turning only", "Only where the camera looks" }
+            };
+            // clang-format on
+
+            if (!config->ReprojectionTranslationMode.has_value())
+                config->ReprojectionTranslationMode = config->ReprojectionTranslationMode.value_or_default();
+
+            PopulateCombo("Keep up with", config->ReprojectionTranslationMode, translations);
+            ShowTooltip("How much of the camera's motion the image keeps up with.\n"
+                        "Less can look cleaner when moving leaves visible gaps");
+
+            const auto wait = CameraLatch::getInstance().waitStats();
+            auto& waitMs = config->ReprojectionCameraWaitMs;
+            bool waitAuto = !waitMs.has_value();
+            const float waitRowStart = ImGui::GetCursorPosX();
+
+            if (ImGui::Checkbox("Auto##wait", &waitAuto))
+            {
+                if (waitAuto)
+                    waitMs.reset();
+                else
+                    waitMs = wait.timeoutMs > 0.0f ? wait.timeoutMs : 4.0f;
+            }
+
+            ImGui::SameLine();
+
+            const float waitSliderWidth = ImGui::CalcItemWidth() - (ImGui::GetCursorPosX() - waitRowStart);
+            float waitValue = waitAuto ? wait.timeoutMs : waitMs.value();
+
+            ImGui::BeginDisabled(waitAuto);
+            ImGui::SetNextItemWidth(waitSliderWidth);
+            if (ImGui::SliderFloat("Longest wait", &waitValue, 0.0f, 10.0f, "%.1f ms") && !waitAuto)
+                waitMs = waitValue;
+            ImGui::EndDisabled();
+            ShowTooltip("The game's newest camera often comes a moment too late for the frame,\n"
+                        "so the frame can wait a little for it.\n"
+                        "Longer: it is there more often. Shorter: less time added to each frame.\n"
+                        "Auto keeps the wait from costing more than about a tenth of the frame time.\n"
+                        "0 = don't wait");
+
+            if (reproject && activeMode != ReprojectionMode::Mouse)
+            {
+                if (wait.suspended)
+                    ImGui::TextColored(StatusWarn(), "Camera in time for %.0f%% of frames, waiting paused",
+                                       reproject->NewerCameraShare() * 100.0f);
+                else
+                    ImGui::TextDisabled("Camera in time for %.0f%% of frames, waiting %.1f ms per frame",
+                                        reproject->NewerCameraShare() * 100.0f, wait.live ? wait.waitedMs : 0.0f);
+                if (const float lead = CameraLatch::getInstance().frameLeadMs(); lead > 0.05f)
+                    ImGui::TextDisabled("LatencyFleX 2 starts frames %.1f ms earlier for it", lead);
+
+                ShowTooltip("Close to 100% is what you want, the reprojection pauses while it stays low.\n"
+                            "A longer wait raises it, at the cost of the time waited per frame.\n"
+                            "Waiting pauses for a while when the camera keeps coming too late anyway");
+            }
+
+            const auto ueCamera = UeCamera::GetStatus();
+
+            switch (ueCamera.state)
+            {
+            case UeCamera::State::Searching:
+            case UeCamera::State::Checking:
+                ImGui::TextDisabled("Unreal Engine camera: looking for it");
+                break;
+            case UeCamera::State::Active:
+                ImGui::TextColored(StatusOk(), "Unreal Engine camera: in use");
+                break;
+            case UeCamera::State::Disabled:
+                ImGui::TextColored(StatusWarn(), "Unreal Engine camera: not usable (%s)", ueCamera.reason.c_str());
+                break;
+            default:
+                ImGui::TextDisabled("Unreal Engine camera: off (%s)", ueCamera.reason.c_str());
+                break;
+            }
+            ShowTooltip("In Unreal Engine games the camera can be read from the game early enough.\n"
+                        "Without it most games share their camera too late and Game camera stays paused.\n"
+                        "[Reprojection] UeGameThreadCamera = auto / true / false");
+
+            const auto cameraScan = CameraScan::GetStatus();
+
+            switch (cameraScan.state)
+            {
+            case CameraScan::State::Searching:
+                ImGui::TextDisabled("Game camera search: looking (%s)", cameraScan.detail.c_str());
+                break;
+            case CameraScan::State::Checking:
+                ImGui::TextDisabled("Game camera search: found, checking it");
+                break;
+            case CameraScan::State::Active:
+                ImGui::TextColored(StatusOk(), "Game camera search: found, in use");
+                break;
+            case CameraScan::State::Disabled:
+                ImGui::TextColored(StatusWarn(), "Game camera search: not found (%s)", cameraScan.reason.c_str());
+                break;
+            default:
+                ImGui::TextDisabled("Game camera search: off (%s)", cameraScan.reason.c_str());
+                break;
+            }
+            ShowTooltip("In other games OptiScaler can look through the game's memory for its camera,\n"
+                        "which is often there a frame before the game shares it. The game is only read, never "
+                        "changed.\n"
+                        "Auto: while Game camera is needed and the game's camera comes too late.\n"
+                        "Keep moving and turning while it looks, a still camera tells it nothing.\n"
+                        "[Reprojection] CameraScan = auto / true / false");
+
+            ImGui::EndDisabled();
         }
     }
 
@@ -6674,18 +7248,6 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 ImGui::Spacing();
                 if (ImGui::TreeNode("Resource Settings"))
                 {
-                    bool makeMVCopies = config->FGMakeMVCopy.value_or_default();
-                    if (ImGui::Checkbox("FG Make MV Copies", &makeMVCopies))
-                        config->FGMakeMVCopy = makeMVCopies;
-                    ShowTooltip("Make a copy of motion vectors to use with OptiFG\n"
-                                "For preventing corruptions that might happen");
-
-                    bool makeDepthCopies = config->FGMakeDepthCopy.value_or_default();
-                    if (ImGui::Checkbox("FG Make Depth Copies", &makeDepthCopies))
-                        config->FGMakeDepthCopy = makeDepthCopies;
-                    ShowTooltip("Make a copy of depth to use with OptiFG\n"
-                                "For preventing corruptions that might happen");
-
                     ImGui::PushItemWidth(115.0f * menuResScale);
                     float depthScaleMax = config->FGDepthScaleMax.value_or_default();
                     if (ImGui::InputFloat("FG Scale Depth Max", &depthScaleMax, 10.0f, 100.0f, "%.1f"))
@@ -6802,7 +7364,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         activeNvngxFg == FGNvngxReplacement::Arturs ||
         (activeNvngxFg == FGNvngxReplacement::Nukems && !state.nukemsFgFileAvailable) ||
         (nvngxLoaded && (Nvngx_FG::supportsDispatchFlags() || activeNvngxFg == FGNvngxReplacement::Nukems ||
-                         activeNvngxFg == FGNvngxReplacement::FFX || activeNvngxFg == FGNvngxReplacement::Combo));
+                         activeNvngxFg == FGNvngxReplacement::FFX));
 
     if (ScopedCard::Shows("fg_nvngx") && activeNvngxFg != FGNvngxReplacement::None && nvngxHasSettings)
     {
@@ -6836,14 +7398,8 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
         }
         else if (activeNvngxFg == FGNvngxReplacement::Custom)
         {
-            SeparatorWithHelpMarker(StrFmt("Frame Generation (%s)", state.activeFgNvngxCustom.c_str()).c_str(),
+            SeparatorWithHelpMarker(StrFmt("Frame Generation (%s)", ActiveNvngxCustomName(state).c_str()).c_str(),
                                     "Custom DLSSG from the custom folder");
-        }
-        else if (activeNvngxFg == FGNvngxReplacement::Combo)
-        {
-            SeparatorWithHelpMarker("Frame Generation (Enabler + FFX)",
-                                    "FFX for middle fake frames, and Enabler for the rest\n\n2x - FFX\n"
-                                    "3x - Enabler\n4x - FFX + Enabler\n5x - Enabler\n6x - FFX + Enabler");
         }
 
         if (nvngxLoaded)
@@ -6853,7 +7409,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
             {
                 auto antighostingVer = Nvngx_FG::extraVersion();
 
-                if (activeNvngxFg == FGNvngxReplacement::Arturs || activeNvngxFg == FGNvngxReplacement::Combo)
+                if (activeNvngxFg == FGNvngxReplacement::Arturs)
                 {
                     auto featureVer = Nvngx_FG::version();
                     ImGui::Text("DE Ver: %d.%d.%d.%d   GB Ver: %d.%d", featureVer.major, featureVer.minor,
@@ -6955,7 +7511,7 @@ void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
                 }
             }
 
-            if (activeNvngxFg == FGNvngxReplacement::FFX || activeNvngxFg == FGNvngxReplacement::Combo)
+            if (activeNvngxFg == FGNvngxReplacement::FFX)
             {
                 if (_ffxFGIndex < 0 || _ffxFGIndex >= (int) state.ffxFGVersionNames.size())
                     _ffxFGIndex = config->FfxFGIndex.value_or_default();
@@ -7196,14 +7752,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
                 currentMethod = "Game's XeLL";
             else if (activeOutput == LowLatencyMode::AntiLag2)
                 currentMethod = "FSR Anti-Lag 2.0";
-            else if (activeOutput == LowLatencyMode::LatencyFlex)
-                currentMethod = "LatencyFlex";
+            else if (activeOutput == LowLatencyMode::LatencyFlex1)
+                currentMethod = "LatencyFleX 1";
             else if (activeOutput == LowLatencyMode::AntiLagVk)
                 currentMethod = "Vulkan AntiLag";
             else if (activeOutput == LowLatencyMode::Reflex)
                 currentMethod = "Reflex";
             else if (activeOutput == LowLatencyMode::FpsLimiter)
                 currentMethod = "FPS Limiter";
+            else if (activeOutput == LowLatencyMode::LatencyFlex2)
+                currentMethod = "LatencyFleX 2";
             else
                 currentMethod = "XeLL";
         }
@@ -7310,16 +7868,21 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
         { LowLatencyInput::OptiScaler, "OptiScaler" },
     };
 
+    // In the order they are shown, not the enum's: its values are saved in the ini
     static std::vector<MenuOption<LowLatencyMode>> lowLatencyOutput = {
         { LowLatencyMode::None, "None" },
         { LowLatencyMode::Auto, "Auto" },
-        { LowLatencyMode::LatencyFlex, "LatencyFlex" },
+        { LowLatencyMode::LatencyFlex1, "LatencyFleX 1" },
+        { LowLatencyMode::LatencyFlex2, "LatencyFleX 2" },
         { LowLatencyMode::AntiLag2, "FSR Anti-Lag 2.0" },
         { LowLatencyMode::XeLL, "XeLL" },
         { LowLatencyMode::AntiLagVk, "AntiLag Vk" },
         { LowLatencyMode::Reflex, "Reflex" },
         { LowLatencyMode::FpsLimiter, "FPS Limiter", "Only limits the FPS" },
     };
+
+    auto outputOption = [](LowLatencyMode mode) -> MenuOption<LowLatencyMode>&
+    { return *std::ranges::find(lowLatencyOutput, mode, &MenuOption<LowLatencyMode>::value); };
 
     LowLatencyInput activeInput {};
     LowLatencyMode activeOutput {};
@@ -7384,7 +7947,7 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        lowLatencyOutput[(uint32_t) LowLatencyMode::None].set_hidden(true);
+        outputOption(LowLatencyMode::None).set_hidden(true);
 
         // Each API has its own, the other API's selection maps to it. The API can change, so no sticky setters.
         const auto api = InputCommon::uses_api();
@@ -7395,10 +7958,9 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
         // AntiLag 2 output can sleep instead while XeFG keeps an XeLL context of its own
         const bool optiXefg = state.activeFgOutput == FGOutput::XeFG;
 
-        lowLatencyOutput[(uint32_t) LowLatencyMode::AntiLag2].hidden = vulkan;
-        lowLatencyOutput[(uint32_t) LowLatencyMode::XeLL].hidden =
-            !outputForced && !optiXefg && (vulkan || api == API::DX11);
-        lowLatencyOutput[(uint32_t) LowLatencyMode::AntiLagVk].hidden = !vulkan;
+        outputOption(LowLatencyMode::AntiLag2).hidden = vulkan;
+        outputOption(LowLatencyMode::XeLL).hidden = !outputForced && !optiXefg && (vulkan || api == API::DX11);
+        outputOption(LowLatencyMode::AntiLagVk).hidden = !vulkan;
 
         auto disable = [](MenuOption<LowLatencyMode>& option, bool condition, const char* reason)
         {
@@ -7406,30 +7968,36 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
             option.tooltip = condition ? reason : "";
         };
 
-        for (auto mode : { LowLatencyMode::Reflex, LowLatencyMode::AntiLag2, LowLatencyMode::AntiLagVk })
+        for (auto mode : { LowLatencyMode::Reflex, LowLatencyMode::AntiLag2, LowLatencyMode::AntiLagVk,
+                           LowLatencyMode::LatencyFlex2 })
         {
             auto reason = InputCommon::output_unavailable(mode, api);
-            disable(lowLatencyOutput[(uint32_t) mode], reason != nullptr, reason);
+            disable(outputOption(mode), reason != nullptr, reason);
         }
 
-        disable(lowLatencyOutput[(uint32_t) LowLatencyMode::LatencyFlex], optiXefg, "Not with XeFG");
+        disable(outputOption(LowLatencyMode::LatencyFlex1), optiXefg, "Not with XeFG");
 
-        lowLatencyOutput[(uint32_t) LowLatencyMode::Auto].label = "Auto";
-        lowLatencyOutput[(uint32_t) LowLatencyMode::Auto].tooltip =
-            vulkan ? "The GPU's own: AntiLag on AMD, Reflex on Nvidia, LatencyFlex otherwise"
-            : api == API::DX11
-                ? "The GPU's own: AntiLag 2 on AMD, Reflex on Nvidia, LatencyFlex otherwise"
-                : "The GPU's own: AntiLag 2 on AMD, Reflex on Nvidia, XeLL on Intel, LatencyFlex otherwise";
+        outputOption(LowLatencyMode::Auto).label = "Auto";
+        outputOption(LowLatencyMode::Auto).tooltip =
+            vulkan             ? "The GPU's own: AntiLag on AMD, Reflex on Nvidia, otherwise LatencyFleX 2 "
+                                 "(LatencyFleX 1 without the device features it needs)"
+            : api == API::DX11 ? "LatencyFleX 2 on DXVK without Nvidia's Reflex, otherwise the GPU's own: "
+                                 "AntiLag 2 on AMD, Reflex on Nvidia, LatencyFleX 1 otherwise"
+                               : "LatencyFleX 2 on vkd3d-proton without Nvidia's Reflex, otherwise the GPU's own: "
+                                 "AntiLag 2 on AMD, Reflex on Nvidia, XeLL on Intel, LatencyFleX 1 otherwise";
 
         if (optiXefg)
         {
-            auto& autoTooltip = lowLatencyOutput[(uint32_t) LowLatencyMode::Auto].tooltip;
+            auto& autoTooltip = outputOption(LowLatencyMode::Auto).tooltip;
             autoTooltip = "XeLL, XeFG paces with it.";
 
-            if (!lowLatencyOutput[(uint32_t) LowLatencyMode::Reflex].disabled)
+            if (!outputOption(LowLatencyMode::Reflex).disabled)
                 autoTooltip += "\nReflex can do the sleeping instead, XeFG keeps an XeLL context of its own.";
-            else if (!lowLatencyOutput[(uint32_t) LowLatencyMode::AntiLag2].disabled)
+            else if (!outputOption(LowLatencyMode::AntiLag2).disabled)
                 autoTooltip += "\nAntiLag 2 can do the sleeping instead, XeFG keeps an XeLL context of its own.";
+
+            if (!outputOption(LowLatencyMode::LatencyFlex2).disabled)
+                autoTooltip += "\nLatencyFleX 2 can do the sleeping instead, XeFG keeps an XeLL context of its own.";
         }
 
         // Frame generation decides the output it works with
@@ -7478,18 +8046,18 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
         ImGui::PopStyleColor();
     }
 
-    if (activeOutput == LowLatencyMode::LatencyFlex)
+    if (activeOutput == LowLatencyMode::LatencyFlex1)
     {
-        static const std::vector<MenuOption<LFXMode>> lfx_modes = {
-            { LFXMode::Conservative, "Conservative", "The safest, but might not reduce latency well" },
-            { LFXMode::Aggressive, "Aggressive",
+        static const std::vector<MenuOption<LFX1Mode>> lfx_modes = {
+            { LFX1Mode::Conservative, "Conservative", "The safest, but might not reduce latency well" },
+            { LFX1Mode::Aggressive, "Aggressive",
               "Improves latency, but in some cases will lower FPS more than expected" },
-            { LFXMode::ReflexIDs, "Reflex ID",
+            { LFX1Mode::ReflexIDs, "Reflex ID",
               "Best when can be used, some games are not compatible (e.g. Cyberpunk)\n"
               "and will fallback to Aggressive" }
         };
 
-        PopulateCombo("LatencyFlex mode", config->FN_LatencyFlexMode, lfx_modes);
+        PopulateCombo("LatencyFleX 1 mode", config->FN_LatencyFlex1Mode, lfx_modes);
     }
 
     static std::vector<MenuOption<ForceReflex>> lowlatency_states = { { ForceReflex::InGame, "Follow in-game" },
@@ -7701,19 +8269,26 @@ void MenuCommon::RenderActiveImageSettings(RenderMenuContext& ctx)
                     ScopedIndent indent {};
                     ImGui::Spacing();
 
-                    const char* optiModels[] = { "Natural D10", "Crisp D10 p50", "Natural D10 (fp16 packed)",
-                                                 "Crisp D10 p50 (fp16 packed)" };
-                    int optiModel = std::clamp(config->OptiSharpenModel.value_or_default(), 0, 3);
+                    const char* optiModels[] = { "Natural D10", "B50-E1", "Crisp D10 p50", "GT-16-Rich" };
+                    int optiModel =
+                        std::clamp(config->OptiSharpenModel.value_or_default(), 0, IM_ARRAYSIZE(optiModels) - 1);
 
                     if (ImGui::Combo("Model", &optiModel, optiModels, IM_ARRAYSIZE(optiModels)))
                         config->OptiSharpenModel = optiModel;
 
-                    ShowTooltip("Natural D10 (default): Natural sharpening.\n"
-                                "Crisp D10 p50: Stronger.\n"
-                                "(fp16 packed): The same networks in half precision, written for packed math.\n"
-                                "Faster on Dx12 / Vulkan, Dx11 runs them in fp32.\n"
-                                "All use a 25 tap (5x5) window and overshoot the local range by up to 15%.\n"
-                                "Each model scales the strength, the top of the slider is its best point.");
+                    ShowTooltip("Natural D10\n"
+                                "Balanced sharpening with a natural look.\n"
+                                "Trained on HDR photos and synthetic scenes with simulated TAA.\n\n"
+                                "B50-E1\n"
+                                "Fewer dark outlines and a higher strength range.\n"
+                                "Trained using a blend of Natural-V4p2 and a DLSS M teacher.\n\n"
+                                "Crisp D10 p50\n"
+                                "Stronger sharpening for a crisper image.\n"
+                                "Trained on the same data as Natural, with sharper targets.\n\n"
+                                "GT-16-Rich\n"
+                                "Enhanced fine detail and texture recovery.\n"
+                                "Trained on rendered scenes including Sponza and Bistro,\n"
+                                "using supersampled reference images.");
 
                     const char* optiViews[] = { "Normal", "Sharpening map", "Change magnitude" };
                     int optiView = std::clamp(config->OptiSharpenDebugView.value_or_default(), 0, 2);
@@ -8610,7 +9185,25 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
         ScopedIndent indent {};
         ImGui::Spacing();
 
-        bool lightTheme = config->LightTheme.value_or_default();
+        static constexpr const char* themes[] = { "Dark", "Light", "Modern" }; // Same order as in MenuTheme
+        int theme = (int) config->Theme.value_or_default();
+
+        ImGui::SetNextItemWidth(150.0f * ctx.menuResScale);
+        if (ImGui::Combo("Theme", &theme, themes, (int) std::size(themes)))
+        {
+            config->Theme = (MenuTheme) theme;
+
+            // Switching from or to the modern theme happens before the next frame
+            if (!modernTheme && config->Theme != MenuTheme::Modern)
+                ApplyThemeStyle();
+        }
+
+        // Comes with its own colors
+        if (modernTheme)
+        {
+            ImGui::Spacing();
+            return;
+        }
 
         static constexpr std::pair<const char*, ImVec4> presets[] = {
             { "Blue", { 0.00f, 0.40f, 0.77f, 1.0f } },   { "Teal", { 0.00f, 1.00f, 0.91f, 1.0f } },
@@ -8642,12 +9235,6 @@ void MenuCommon::RenderThemeSettings(RenderMenuContext& ctx)
             }
             ImGui::PopID();
         };
-
-        if (ImGui::Checkbox("Light Theme", &lightTheme))
-        {
-            config->LightTheme = lightTheme;
-            ApplyThemeStyle();
-        }
 
         SectionTitle("Accent Colour");
 
@@ -8922,6 +9509,11 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
             ImGui::EndDisabled();
 
+            optionCheckbox("Hide API", config->FpsOverlayHideApi, "Hide API in front of the FPS row");
+            ImGui::SameLine(0.0f, 6.0f);
+            optionCheckbox("Hide Upscaler", config->FpsOverlayHideUpscaler,
+                           "Hide upscaler info at the end of the FPS row");
+
             ImGui::BeginDisabled(custom);
             optionCheckbox("Upscale Ratio in Presets", config->FpsOverlayShowRatio,
                            "The Upscale Ratio row in the presets from Simple on, Custom has it in its rows");
@@ -8952,6 +9544,8 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
                 {
                     config->FpsOverlayRows.reset();
                     config->FpsOverlayFpsRowType.reset();
+                    config->FpsOverlayHideApi.reset();
+                    config->FpsOverlayHideUpscaler.reset();
                 }
 
                 config->FpsOverlayRowSpacing.reset();
@@ -9032,8 +9626,16 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
                 config->FpsOverlayGraphHeight = graphHeight;
 
             float rounding = config->FpsOverlayRounding.value_or_default();
-            if (ImGui::SliderFloat("Corner Rounding", &rounding, 0.0f, 16.0f, rounding < 0.5f ? "Square" : "%.0f px",
-                                   ImGuiSliderFlags_AlwaysClamp))
+            if (ModernTheme::IsActive())
+            {
+                const auto text = rounding < 0.5f ? std::string("Square") : StrFmt("%.0f px", rounding);
+
+                ImGui::SetNextItemWidth(ModernTheme::Units(65.0f));
+                if (const int direction = ModernTheme::SpinBox("Corner Rounding", text.c_str()))
+                    config->FpsOverlayRounding = std::clamp(std::round(rounding) + (float) direction, 0.0f, 16.0f);
+            }
+            else if (ImGui::SliderFloat("Corner Rounding", &rounding, 0.0f, 16.0f,
+                                        rounding < 0.5f ? "Square" : "%.0f px", ImGuiSliderFlags_AlwaysClamp))
             {
                 config->FpsOverlayRounding = std::round(rounding);
             }
@@ -9093,16 +9695,33 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
 
             // 7, below the range, is the menu's font size
             float fontSizeValue = config->FpsOverlayFontSize.value_or(7.0f);
-            if (ImGui::SliderFloat("Font Size", &fontSizeValue, 7.0f, 48.0f,
-                                   config->FpsOverlayFontSize.has_value() ? "%.0f px" : "Menu font size",
-                                   ImGuiSliderFlags_AlwaysClamp))
+            if (ModernTheme::IsActive())
+            {
+                const auto text =
+                    config->FpsOverlayFontSize.has_value() ? StrFmt("%.0f px", fontSizeValue) : std::string("Auto");
+
+                ImGui::SetNextItemWidth(ModernTheme::Units(65.0f));
+                if (const int direction = ModernTheme::SpinBox("Font Size", text.c_str()))
+                {
+                    const float newSize = std::min(std::round(fontSizeValue) + (float) direction, 48.0f);
+
+                    if (newSize < 8.0f)
+                        config->FpsOverlayFontSize.reset();
+                    else
+                        config->FpsOverlayFontSize = newSize;
+                }
+            }
+            else if (ImGui::SliderFloat("Font Size", &fontSizeValue, 7.0f, 48.0f,
+                                        config->FpsOverlayFontSize.has_value() ? "%.0f px" : "Menu font size",
+                                        ImGuiSliderFlags_AlwaysClamp))
             {
                 if (fontSizeValue < 8.0f)
                     config->FpsOverlayFontSize.reset();
                 else
                     config->FpsOverlayFontSize = std::round(fontSizeValue);
             }
-            ShowTooltip("Before the overlay's scale, the far left is the menu's font size");
+            ShowTooltip(ModernTheme::IsActive() ? "Before the overlay's scale, Auto is the menu's font size"
+                                                : "Before the overlay's scale, the far left is the menu's font size");
 
             float letterSpacing = config->FpsOverlayLetterSpacing.value_or_default();
             if (ImGui::SliderFloat("Letter Spacing", &letterSpacing, -2.0f, 8.0f, "%.1f px",
@@ -9151,7 +9770,9 @@ void MenuCommon::RenderFpsOverlaySettings(RenderMenuContext& ctx)
             {
                 const auto& style = ImGui::GetStyle();
                 const float gap = style.ItemSpacing.x * 2.0f;
-                const float width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
+                const float button = ModernTheme::IsActive() ? ModernTheme::Units(ModernTheme::ColorDropdownWidth)
+                                                             : ImGui::GetFrameHeight();
+                const float width = button + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label).x;
 
                 if (!firstColorItem && ImGui::GetItemRectMax().x + gap + width <= rowRight)
                     ImGui::SameLine(0.0f, gap);
@@ -9335,177 +9956,257 @@ void MenuCommon::RenderVsyncSettings(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
     auto config = ctx.config;
-    auto& currentFeature = ctx.currentFeature;
+
+    SectionTitle("V-Sync Settings");
+    ScopedID sectionId { "V-Sync Settings" };
+
+    if (state.swapchainApi == Vulkan)
+    {
+        RenderPresentModeSettings(ctx);
+        return;
+    }
+
+    if (!state.dxgiOnVulkan)
+    {
+        RenderDxgiVsyncSettings(ctx);
+        return;
+    }
+
+    // D3D games on dxvk/vkd3d-proton: V-Sync through their Vulkan swapchain's present mode or the DXGI present
+    const bool throughVulkan = config->VsyncThroughVulkan.value_or_default();
+
+    if (ImGui::BeginCombo("V-Sync Through", throughVulkan ? "Vulkan" : "DXGI"))
+    {
+        if (ImGui::Selectable("Vulkan", throughVulkan))
+            config->VsyncThroughVulkan = true;
+
+        if (ImGui::Selectable("DXGI", !throughVulkan))
+            config->VsyncThroughVulkan = false;
+
+        ImGui::EndCombo();
+    }
+
+    ShowTooltip("dxvk/vkd3d-proton present the game's frames through a Vulkan swapchain.\n\n"
+                "Vulkan: overrides that swapchain's present mode.\n"
+                "DXGI: changes the game's DXGI present, as on native D3D.");
+
+    if (config->VsyncThroughVulkan.value_or_default() != throughVulkan && config->ForceVsync.has_value() &&
+        state.activeFgOutput == FGOutput::XeFG && state.currentFG != nullptr)
+    {
+        // The DXGI sync interval changes, to prevent XeLL issues
+        LOG_DEBUG("V-Sync change detected, forcing XeFG reset");
+        state.WAR_xefgRequestFGToggle = true;
+    }
+
+    if (throughVulkan)
+        RenderPresentModeSettings(ctx);
+    else
+        RenderDxgiVsyncSettings(ctx);
+}
+
+void MenuCommon::RenderDxgiVsyncSettings(RenderMenuContext& ctx)
+{
+    auto& state = ctx.state;
+    auto config = ctx.config;
     auto& menuResScale = ctx.menuResScale;
 
-    // DX11 & DX12 -----------------------------
-    if (state.swapchainApi != Vulkan)
+    auto OverrideVsync = config->OverrideVsync.value_or_default();
     {
-        // V-SYNC -----------------------------
-        SectionTitle("V-Sync Settings");
+        if (ImGui::Checkbox("Override Vsync", &OverrideVsync))
         {
-            ScopedID sectionId { "V-Sync Settings" };
+            config->OverrideVsync = OverrideVsync;
+            LOG_DEBUG("Enabled OverrideVsync: {}", OverrideVsync);
+        }
+        ShowTooltip("Force override the game's V-Sync settings.\n\n"
+                    "Useful for example when XeFG is locked to V-sync\n"
+                    "frame cap despite toggling Vsync off (e.g. Nioh 3)\n\n"
+                    "After changing, please Save Settings and restart.");
+    }
 
-            auto OverrideVsync = config->OverrideVsync.value_or_default();
-            {
-                if (ImGui::Checkbox("Override Vsync", &OverrideVsync))
-                {
-                    config->OverrideVsync = OverrideVsync;
-                    LOG_DEBUG("Enabled OverrideVsync: {}", OverrideVsync);
-                }
-                ShowTooltip("Force override the game's V-Sync settings.\n\n"
-                            "Useful for example when XeFG is locked to V-sync\n"
-                            "frame cap despite toggling Vsync off (e.g. Nioh 3)\n\n"
-                            "After changing, please Save Settings and restart.");
-            }
+    auto forceVsyncOn = config->ForceVsync.has_value() && config->ForceVsync.value();
+    auto forceVsyncOff = config->ForceVsync.has_value() && !config->ForceVsync.value();
+    bool vsyncChanged = false;
 
-            auto forceVsyncOn = config->ForceVsync.has_value() && config->ForceVsync.value();
-            auto forceVsyncOff = config->ForceVsync.has_value() && !config->ForceVsync.value();
-            bool vsyncChanged = false;
-
-            if (ImGui::Checkbox("V-Sync On", &forceVsyncOn))
-            {
-                if (forceVsyncOn)
-                {
-                    config->ForceVsync = true;
-                    vsyncChanged = true;
-                }
-                else
-                {
-                    config->ForceVsync.reset();
-                    vsyncChanged = true;
-                }
-            }
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (ImGui::Checkbox("V-Sync Off", &forceVsyncOff))
-            {
-                if (forceVsyncOff)
-                {
-                    config->ForceVsync = false;
-                    vsyncChanged = true;
-                }
-                else
-                {
-                    config->ForceVsync.reset();
-                    vsyncChanged = true;
-                }
-            }
-            ImGui::SameLine(0.0f, 16.0f);
-
-            ImGui::BeginDisabled(!forceVsyncOn);
-
-            ImGui::PushItemWidth(50.0f * menuResScale);
-
-            auto vsyncBuf = StrFmt("%d", config->VsyncInterval.value_or_default());
-            if (ImGui::BeginCombo("Sync Int.", vsyncBuf.c_str()))
-            {
-                if (ImGui::Selectable("0", config->VsyncInterval.value_or_default() == 0))
-                {
-                    config->VsyncInterval = 0;
-                    vsyncChanged = true;
-                }
-
-                if (ImGui::Selectable("1", config->VsyncInterval.value_or_default() == 1))
-                {
-                    config->VsyncInterval = 1;
-                    vsyncChanged = true;
-                }
-
-                if (ImGui::Selectable("2", config->VsyncInterval.value_or_default() == 2))
-                {
-                    config->VsyncInterval = 2;
-                    vsyncChanged = true;
-                }
-
-                if (ImGui::Selectable("3", config->VsyncInterval.value_or_default() == 3))
-                {
-                    config->VsyncInterval = 3;
-                    vsyncChanged = true;
-                }
-
-                ImGui::EndCombo();
-            }
-            ImGui::PopItemWidth();
-
-            ShowTooltip("Controls the DXGI Present sync interval, which determines how\n"
-                        "the swap chain waits for vertical refresh.\n\n"
-                        "0  = Present immediately, no VSync wait.\n"
-                        "1  = Sync to every refresh, normal VSync.\n"
-                        "2+ = Present every N refreshes, reducing effective frame rate.\n\n"
-                        "Higher values can reduce tearing but may increase latency and cap FPS.\n"
-                        "For most games, use 0 for lowest latency or 1 for normal VSync.");
-
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 16.0f);
-
-            if (ImGui::Button("Reset##10"))
-            {
-                config->ForceVsync.reset();
-                vsyncChanged = true;
-            }
-
-            ShowTooltip("Force V-Sync On/Off & Sync Interval options");
-
-            if (vsyncChanged && state.activeFgOutput == FGOutput::XeFG && state.currentFG != nullptr)
-            {
-                // To prevent XeLL issues
-                LOG_DEBUG("V-Sync change detected, forcing XeFG reset");
-                state.WAR_xefgRequestFGToggle = true;
-            }
+    if (ImGui::Checkbox("V-Sync On", &forceVsyncOn))
+    {
+        if (forceVsyncOn)
+        {
+            config->ForceVsync = true;
+            vsyncChanged = true;
+        }
+        else
+        {
+            config->ForceVsync.reset();
+            vsyncChanged = true;
         }
     }
-    else
+    ImGui::SameLine(0.0f, 16.0f);
+
+    if (ImGui::Checkbox("V-Sync Off", &forceVsyncOff))
     {
-        SectionTitle("V-Sync Settings");
+        if (forceVsyncOff)
         {
-            ScopedID sectionId { "V-Sync Settings" };
-
-            const auto& forced = config->VulkanPresentMode;
-            const char* preview = forced.has_value() ? VulkanHooks::PresentModeName(forced.value()) : "Game's";
-            bool changed = false;
-
-            if (ImGui::BeginCombo("Present Mode", preview))
-            {
-                if (ImGui::Selectable("Game's", !forced.has_value()))
-                {
-                    config->VulkanPresentMode.reset();
-                    changed = true;
-                }
-
-                for (uint32_t i = 0; i < std::size(VulkanHooks::PresentModes); i++)
-                {
-                    const auto& entry = VulkanHooks::PresentModes[i];
-
-                    if ((state.vkPresentModeMask & (1u << i)) == 0)
-                        continue;
-
-                    if (ImGui::Selectable(entry.name, forced.has_value() && forced.value() == entry.mode))
-                    {
-                        config->VulkanPresentMode = (int) entry.mode;
-                        changed = true;
-                    }
-                }
-
-                ImGui::EndCombo();
-            }
-
-            ShowTooltip("Overrides the game's Vulkan present mode, the game recreates its swapchain to apply it.\n\n"
-                        "Immediate: no V-Sync, tears.\n"
-                        "Mailbox: no tearing, newest frame replaces the queued one.\n"
-                        "FIFO: V-Sync.\n"
-                        "FIFO Relaxed: V-Sync, tears when below the refresh rate.\n"
-                        "FIFO Latest Ready: V-Sync, shows the newest ready frame at each refresh.\n\n"
-                        "Mailbox and FIFO Latest Ready can drop generated frames above the refresh rate.\n"
-                        "Only modes the display supports are listed.");
-
-            if (state.vkGamePresentMode >= 0)
-                ImGui::Text("Game's present mode: %s", VulkanHooks::PresentModeName(state.vkGamePresentMode));
-
-            if (changed)
-                state.vkPresentModeChanged = true;
+            config->ForceVsync = false;
+            vsyncChanged = true;
+        }
+        else
+        {
+            config->ForceVsync.reset();
+            vsyncChanged = true;
         }
     }
+    ImGui::SameLine(0.0f, 16.0f);
+
+    ImGui::BeginDisabled(!forceVsyncOn);
+
+    ImGui::PushItemWidth(50.0f * menuResScale);
+
+    auto vsyncBuf = StrFmt("%d", config->VsyncInterval.value_or_default());
+    if (ModernTheme::IsActive())
+    {
+        const int interval = (int) config->VsyncInterval.value_or_default();
+        const int newInterval = std::clamp(interval + ModernTheme::SpinBox("Sync Int.", vsyncBuf.c_str()), 0, 3);
+
+        if (newInterval != interval)
+        {
+            config->VsyncInterval = (UINT) newInterval;
+            vsyncChanged = true;
+        }
+    }
+    else if (ImGui::BeginCombo("Sync Int.", vsyncBuf.c_str()))
+    {
+        if (ImGui::Selectable("0", config->VsyncInterval.value_or_default() == 0))
+        {
+            config->VsyncInterval = 0;
+            vsyncChanged = true;
+        }
+
+        if (ImGui::Selectable("1", config->VsyncInterval.value_or_default() == 1))
+        {
+            config->VsyncInterval = 1;
+            vsyncChanged = true;
+        }
+
+        if (ImGui::Selectable("2", config->VsyncInterval.value_or_default() == 2))
+        {
+            config->VsyncInterval = 2;
+            vsyncChanged = true;
+        }
+
+        if (ImGui::Selectable("3", config->VsyncInterval.value_or_default() == 3))
+        {
+            config->VsyncInterval = 3;
+            vsyncChanged = true;
+        }
+
+        ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+
+    ShowTooltip("Controls the DXGI Present sync interval, which determines how\n"
+                "the swap chain waits for vertical refresh.\n\n"
+                "0  = Present immediately, no VSync wait.\n"
+                "1  = Sync to every refresh, normal VSync.\n"
+                "2+ = Present every N refreshes, reducing effective frame rate.\n\n"
+                "Higher values can reduce tearing but may increase latency and cap FPS.\n"
+                "For most games, use 0 for lowest latency or 1 for normal VSync.");
+
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, 16.0f);
+
+    if (ImGui::Button("Reset##10"))
+    {
+        config->ForceVsync.reset();
+        vsyncChanged = true;
+    }
+
+    ShowTooltip("Force V-Sync On/Off & Sync Interval options");
+
+    if (vsyncChanged && state.activeFgOutput == FGOutput::XeFG && state.currentFG != nullptr)
+    {
+        // To prevent XeLL issues
+        LOG_DEBUG("V-Sync change detected, forcing XeFG reset");
+        state.WAR_xefgRequestFGToggle = true;
+    }
+}
+
+void MenuCommon::RenderPresentModeSettings(RenderMenuContext& ctx)
+{
+    auto& state = ctx.state;
+    auto config = ctx.config;
+
+    const auto& forced = config->VulkanPresentMode;
+    const char* preview = forced.has_value() ? VulkanHooks::PresentModeName(forced.value()) : "Game's";
+    bool changed = false;
+
+    const auto copyStatus = ExactSwapchain_Vk::GetStatus();
+    const auto comboPos = ImGui::GetCursorScreenPos();
+    const float comboWidth = ImGui::CalcItemWidth();
+    auto comboDrawList = ImGui::GetWindowDrawList(); // The popup's is the current one while the combo is open
+
+    const bool comboOpen = ImGui::BeginCombo("Present Mode", preview);
+
+    // Dimmed tag in the combo itself, left of its arrow
+    if (copyStatus.has_value())
+    {
+        const char* tag = "Copy";
+        auto& style = ImGui::GetStyle();
+
+        const ImVec2 tagPos(comboPos.x + comboWidth - ImGui::GetFrameHeight() - style.FramePadding.x -
+                                ImGui::CalcTextSize(tag).x,
+                            comboPos.y + style.FramePadding.y);
+        comboDrawList->AddText(tagPos, ImGui::GetColorU32(ImGuiCol_TextDisabled), tag);
+    }
+
+    if (comboOpen)
+    {
+        if (ImGui::Selectable("Game's", !forced.has_value()))
+        {
+            config->VulkanPresentMode.reset();
+            changed = true;
+        }
+
+        for (uint32_t i = 0; i < std::size(VulkanHooks::PresentModes); i++)
+        {
+            const auto& entry = VulkanHooks::PresentModes[i];
+
+            if ((state.vkPresentModeMask & (1u << i)) == 0)
+                continue;
+
+            if (ImGui::Selectable(entry.name, forced.has_value() && forced.value() == entry.mode))
+            {
+                config->VulkanPresentMode = (int) entry.mode;
+                changed = true;
+            }
+        }
+
+        ImGui::EndCombo();
+    }
+
+    std::string tip = "Overrides the Vulkan swapchain's present mode, the swapchain is recreated to apply it.\n\n"
+                      "Immediate: no V-Sync, tears.\n"
+                      "Mailbox: no tearing, newest frame replaces the queued one.\n"
+                      "FIFO: V-Sync.\n"
+                      "FIFO Relaxed: V-Sync, tears when below the refresh rate.\n"
+                      "FIFO Latest Ready: V-Sync, shows the newest ready frame at each refresh.\n\n"
+                      "Mailbox and FIFO Latest Ready can drop generated frames above the refresh rate.\n"
+                      "Only modes the display supports are listed.";
+
+    if (copyStatus.has_value())
+    {
+        tip += std::format("\n\nCopy: this mode's swapchain has {} images, but the game breaks with more than the {}\n"
+                           "it asked for. It renders to {} separate ones, each frame is copied when presented.\n"
+                           "Has a small performance impact.",
+                           copyStatus->swapchainImages, copyStatus->gameImages, copyStatus->gameImages);
+    }
+
+    ShowTooltip(tip.c_str());
+
+    if (state.vkGamePresentMode >= 0)
+        ImGui::Text("Game's present mode: %s", VulkanHooks::PresentModeName(state.vkGamePresentMode));
+
+    if (changed)
+        state.vkPresentModeChanged = true;
 }
 
 void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
@@ -9644,7 +10345,23 @@ void MenuCommon::RenderApiAndTextureSettings(RenderMenuContext& ctx)
 
             auto selectedAF =
                 config->AnisotropyOverride.has_value() ? std::to_string(config->AnisotropyOverride.value()) : "Auto";
-            if (ImGui::BeginCombo("Force Anisotropic Filtering", selectedAF.c_str()))
+            if (ModernTheme::IsActive())
+            {
+                // Auto, 1, 2, 4, 8, 16
+                const int value = config->AnisotropyOverride.value_or(0);
+                const int step = value <= 0 ? 0 : (int) std::bit_width((unsigned int) value);
+                const int newStep =
+                    std::clamp(step + ModernTheme::SpinBox("Force Anisotropic Filtering", selectedAF.c_str()), 0, 5);
+
+                if (newStep != step)
+                {
+                    if (newStep == 0)
+                        config->AnisotropyOverride.reset();
+                    else
+                        config->AnisotropyOverride = 1 << (newStep - 1);
+                }
+            }
+            else if (ImGui::BeginCombo("Force Anisotropic Filtering", selectedAF.c_str()))
             {
                 if (ImGui::Selectable("Auto", !config->AnisotropyOverride.has_value()))
                     config->AnisotropyOverride.reset();
@@ -9726,6 +10443,24 @@ void MenuCommon::RenderMenuScaleSettings(RenderMenuContext& ctx)
     SectionTitle("Menu");
 
     ImGui::PushItemWidth(100.0f * menuResScale);
+
+    if (modernTheme)
+    {
+        const auto autoScale = config->MenuScale.has_value() ? "Auto" : StrFmt("Auto (%dx)", (int) menuResScale);
+        const char* scales[] = { autoScale.c_str(), "1x", "2x" };
+        int selected = config->MenuScale.has_value() ? (int) menuResScale : 0;
+
+        if (ImGui::Combo("Menu Scale", &selected, scales, (int) std::size(scales)))
+        {
+            if (selected == 0)
+                config->MenuScale.reset();
+            else
+                config->MenuScale = (float) selected;
+        }
+
+        ImGui::PopItemWidth();
+        return;
+    }
 
     auto autoText = config->MenuScale.has_value() ? "Auto" : StrFmt("Auto (%3.1f)", menuResScale);
     // clang-format off
@@ -9854,7 +10589,7 @@ void MenuCommon::RenderDetectedCard(RenderMenuContext& ctx)
     ImGui::PopStyleVar(2);
 }
 
-static const char* NvngxFgName(const State& state)
+static std::string NvngxFgName(const State& state)
 {
     switch (state.activeFgNvngx)
     {
@@ -9867,10 +10602,17 @@ static const char* NvngxFgName(const State& state)
     case FGNvngxReplacement::FFX:
         return "FFX";
     case FGNvngxReplacement::Custom:
-        return state.activeFgNvngxCustom.c_str();
+        return ActiveNvngxCustomName(state);
     default:
         return "Combo";
     }
+}
+
+static std::string InputApiLabel(const State& state, IFeature* currentFeature)
+{
+    if (currentFeature == nullptr || !currentFeature->IsInited())
+        return "None";
+    return ApiUpscalerInputName(state.currentInputApiName);
 }
 
 void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
@@ -9975,7 +10717,7 @@ void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
                                : IdentifyGpu::gameUsesVkd3dProton() ? " (VKD3D)"
                                                                     : ""));
             pair("Swapchain", ApiName(state.swapchainApi));
-            pair("Input", ApiUpscalerInputName(state.currentInputApiName));
+            pair("Input", InputApiLabel(state, currentFeature));
 
             if (active)
             {
@@ -10098,12 +10840,20 @@ void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
 
 static bool IsUpscalerActive(IFeature* feature) { return feature != nullptr && !feature->IsFrozen(); }
 
-static float FooterPlotHeight() { return ImGui::GetFrameHeight() * 1.0f; }
+static float FooterPlotHeight()
+{
+    return ModernTheme::IsActive() ? ModernTheme::Units(28.0f) : ImGui::GetFrameHeight();
+}
 
 // Everything RenderMainMenuFooter draws, every item is followed by the item spacing
 static float FooterHeight()
 {
     const auto& style = ImGui::GetStyle();
+
+    // Graphs, buttons and the status bar
+    if (ModernTheme::IsActive())
+        return style.ItemSpacing.y * 4.0f + ImGui::GetTextLineHeight() + FooterPlotHeight() +
+               ModernTheme::Units(ModernTheme::DialogButtonHeight) + ModernTheme::StatusPaneHeight();
 
     return 1.0f + style.ItemSpacing.y * 5.0f + ImGui::GetTextLineHeight() + FooterPlotHeight() +
            ImGui::GetFrameHeight();
@@ -10347,6 +11097,82 @@ void MenuCommon::RenderCustomTabSettings(RenderMenuContext& ctx)
     }
 }
 
+struct CompactStatus
+{
+    const char* label;
+    std::string text;
+    ImVec4 color;
+};
+
+// State of the upscaler, FG and spoofing in a few words, visible on every tab
+static std::vector<CompactStatus> GetCompactStatus(State& state, Config* config, IFeature* currentFeature)
+{
+    std::vector<CompactStatus> items;
+    const ImVec4 dimmed = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+
+    if (currentFeature == nullptr || !currentFeature->IsInited())
+        items.push_back({ "SR", "None", dimmed });
+    else if (currentFeature->IsFrozen())
+        items.push_back({ "SR", "Idle", StatusWarn() });
+    else
+    {
+        const float renderWidth = (float) currentFeature->RenderWidth();
+        const float upscaleRatio = renderWidth > 0.0f ? (float) currentFeature->TargetWidth() / renderWidth : 0.0f;
+
+        items.push_back({ "SR", StrFmt("%s (%.2f)", currentFeature->ShortName().c_str(), upscaleRatio), StatusOk() });
+    }
+
+    auto fg = state.CurrentFG();
+
+    // Nvngx replacements don't use currentFG, have to use the DLSSG state detected from the game.
+    // Flip Meter calls the replacement itself and counts its own frames
+    if (state.activeFgNvngx != FGNvngxReplacement::None && state.activeFgOutput != FGOutput::FlipMeter)
+    {
+        const int detectedCount = state.DlssgDetectedInterpolationCount();
+
+        if (detectedCount <= 0)
+        {
+            items.push_back({ "FG", "Off", dimmed });
+        }
+        else
+        {
+            const bool unsupported = detectedCount > Nvngx_FG::getMaxFakeFramesCount();
+            items.push_back({ "FG", StrFmt("%s %dx", NvngxFgName(state).c_str(), detectedCount + 1),
+                              unsupported ? StatusWarn() : StatusOk() });
+        }
+    }
+    else if (fg != nullptr && fg->IsGenerating())
+    {
+        // Reprojection as the output generates no frames
+        if (state.activeFgOutput == FGOutput::Reprojection)
+            items.push_back({ "FG", fg->Name(), StatusOk() });
+        else
+            items.push_back({ "FG", StrFmt("%s %ux", fg->Name(), fg->GetInterpolatedFrameCount() + 1), StatusOk() });
+    }
+    else
+    {
+        items.push_back({ "FG", "Off", dimmed });
+    }
+
+    const bool dxgiSpoofing = config->DxgiSpoofing.value_or_default();
+    const bool vkSpoofing = config->VulkanSpoofing.value_or_default();
+    const bool vkExtSpoofing = config->VulkanExtensionSpoofing.value_or_default();
+
+    const char* spoofing = vkSpoofing && vkExtSpoofing ? "VLK + Ext"
+                           : vkSpoofing                ? "VLK"
+                           : vkExtSpoofing             ? "VLK Ext"
+                           : dxgiSpoofing              ? "DXGI"
+                                                       : nullptr;
+
+    items.push_back({ "Spoof", spoofing != nullptr ? spoofing : "No", spoofing != nullptr ? StatusOk() : dimmed });
+
+    // OptiPatcher status only visible when used
+    if (state.isOptiPatcherSucceed)
+        items.push_back({ "OP", "Yes", StatusOk() });
+
+    return items;
+}
+
 void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
 {
     auto& state = ctx.state;
@@ -10424,6 +11250,90 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         }
     }
 
+    auto drawTabContent = [&]()
+    {
+        if (selectedMenuTab >= builtinTabCount)
+        {
+            PluginApi::DrawTab(selectedMenuTab - builtinTabCount, menuResScale, pluginTextColor);
+            return;
+        }
+
+        const Tab& tab = tabs[selectedMenuTab];
+
+        if (tab.draw != nullptr)
+            tab.draw(ctx);
+
+        size_t boxCount = 0;
+        const MenuBox* boxes = GetMenuBoxes(boxCount);
+        DrawFn lastSource = nullptr;
+
+        for (size_t i = 0; i < boxCount; i++)
+        {
+            if (strcmp(boxes[i].tab, tab.label) != 0)
+                continue;
+
+            // A function with several boxes is drawn once for all of them
+            if (boxes[i].draw == nullptr)
+            {
+                if (boxes[i].source != lastSource)
+                    boxes[i].source(ctx);
+            }
+            else
+            {
+                boxes[i].draw(ctx);
+            }
+
+            lastSource = boxes[i].source;
+        }
+    };
+
+    // Tabs on top of the content instead of a sidebar
+    if (ModernTheme::IsActive())
+    {
+        ImVector<ModernTheme::TabItem> items;
+        std::vector<int> itemTabs;
+        int selectedItem = 0;
+
+        for (int i = 0; i < tabCount; i++)
+        {
+            if (!isTabVisible(i))
+                continue;
+
+            if (i == selectedMenuTab)
+                selectedItem = items.Size;
+
+            if (i >= builtinTabCount)
+            {
+                const auto& pluginTab = pluginTabs[i - builtinTabCount];
+                items.push_back({ pluginTab.name.c_str(), pluginTab.description.c_str() });
+            }
+            else
+            {
+                items.push_back({ tabs[i].displayLabel != nullptr ? tabs[i].displayLabel(ctx) : tabs[i].label });
+            }
+
+            itemTabs.push_back(i);
+        }
+
+        const float pageHeight = ImGui::GetContentRegionAvail().y - FooterHeight();
+
+        const int clicked = ModernTheme::TabStrip(items, selectedItem, pageHeight);
+
+        ImGui::PushID(selectedMenuTab);
+        ModernTheme::BeginPage("##MenuTabBody", true);
+
+        drawTabContent();
+
+        ModernTheme::EndPage();
+        ImGui::PopID();
+
+        // On the next frame, so the tab and its page change together
+        if (clicked >= 0)
+            selectedMenuTab = itemTabs[clicked];
+
+        return;
+    }
+
     const auto& style = ImGui::GetStyle();
 
     // Space kept free below for the frametime graph and the buttons
@@ -10484,12 +11394,10 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             drawList->PopClipRect();
         }
 
-        // OptiPatcher status only visible when used
-        const bool optiPatcher = state.isOptiPatcherSucceed;
-
         // Compact state of the upscaler and FG pinned to the bottom of the sidebar
-        const float statusLines = 3.0f + (optiPatcher ? 1.0f : 0.0f);
-        const float statusHeight = 1.0f + ImGui::GetTextLineHeightWithSpacing() * statusLines + style.ItemSpacing.y;
+        const auto statusItems = GetCompactStatus(state, config, currentFeature);
+        const float statusHeight =
+            1.0f + ImGui::GetTextLineHeightWithSpacing() * (float) statusItems.size() + style.ItemSpacing.y;
         const float gap = ImGui::GetContentRegionAvail().y - statusHeight - style.ItemSpacing.y;
         if (gap > 0.0f)
             ImGui::Dummy(ImVec2(0.0f, gap));
@@ -10497,78 +11405,11 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         ImGui::Separator();
         ImGui::Spacing();
 
-        ImGui::TextDisabled("SR");
-        ImGui::SameLine(0.0f, 8.0f * menuResScale);
-        if (currentFeature == nullptr || !currentFeature->IsInited())
-            ImGui::TextDisabled("None");
-        else if (currentFeature->IsFrozen())
-            ImGui::TextColored(StatusWarn(), "Idle");
-        else
+        for (const auto& item : statusItems)
         {
-            const float renderWidth = (float) currentFeature->RenderWidth();
-            const float upscaleRatio = renderWidth > 0.0f ? (float) currentFeature->TargetWidth() / renderWidth : 0.0f;
-
-            ImGui::TextColored(StatusOk(), "%s (%.2f)", currentFeature->ShortName().c_str(), upscaleRatio);
-        }
-
-        ImGui::TextDisabled("FG");
-        ImGui::SameLine(0.0f, 8.0f * menuResScale);
-        auto fg = state.CurrentFG();
-
-        // Nvngx replacements don't use currentFG, have to use the DLSSG state detected from the game.
-        // Flip Meter calls the replacement itself and counts its own frames
-        const FGNvngxReplacement activeNvngxFg = state.activeFgNvngx;
-
-        if (activeNvngxFg != FGNvngxReplacement::None && state.activeFgOutput != FGOutput::FlipMeter)
-        {
-            const char* nvngxName = NvngxFgName(state);
-            const int detectedCount = state.DlssgDetectedInterpolationCount();
-
-            if (detectedCount <= 0)
-            {
-                ImGui::TextDisabled("Off");
-            }
-
-            else
-            {
-                const bool unsupported = detectedCount > Nvngx_FG::getMaxFakeFramesCount();
-                ImGui::TextColored(unsupported ? StatusWarn() : StatusOk(), "%s %dx", nvngxName, detectedCount + 1);
-            }
-        }
-
-        else if (fg != nullptr && fg->IsGenerating())
-        {
-            // Reprojection as the output generates no frames
-            if (state.activeFgOutput == FGOutput::Reprojection)
-                ImGui::TextColored(StatusOk(), "%s", fg->Name());
-            else
-                ImGui::TextColored(StatusOk(), "%s %ux", fg->Name(), fg->GetInterpolatedFrameCount() + 1);
-        }
-        else
-            ImGui::TextDisabled("Off");
-
-        const bool dxgiSpoofing = config->DxgiSpoofing.value_or_default();
-        const bool vkSpoofing = config->VulkanSpoofing.value_or_default();
-        const bool vkExtSpoofing = config->VulkanExtensionSpoofing.value_or_default();
-
-        ImGui::TextDisabled("Spoof");
-        ImGui::SameLine(0.0f, 8.0f * menuResScale);
-        if (vkSpoofing && vkExtSpoofing)
-            ImGui::TextColored(StatusOk(), "VLK + Ext");
-        else if (vkSpoofing)
-            ImGui::TextColored(StatusOk(), "VLK");
-        else if (vkExtSpoofing)
-            ImGui::TextColored(StatusOk(), "VLK Ext");
-        else if (dxgiSpoofing)
-            ImGui::TextColored(StatusOk(), "DXGI");
-        else
-            ImGui::TextDisabled("No");
-
-        if (optiPatcher)
-        {
-            ImGui::TextDisabled("OP");
+            ImGui::TextDisabled("%s", item.label);
             ImGui::SameLine(0.0f, 8.0f * menuResScale);
-            ImGui::TextColored(StatusOk(), "Yes");
+            ImGui::TextColored(item.color, "%s", item.text.c_str());
         }
     }
 
@@ -10579,54 +11420,15 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     // Scrollable content of the tab -----------------------------
     ImGui::BeginChild("##MenuContent", ImVec2(0.0f, -footerHeight), ImGuiChildFlags_NavFlattened,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    if (selectedMenuTab >= builtinTabCount)
-    {
-        // Own ID per tab, so every tab remembers its scroll position
-        ImGui::PushID(selectedMenuTab);
-        ImGui::BeginChild("##MenuTabBody", ImVec2(0.0f, 0.0f));
+    // Own ID per tab, so every tab remembers its scroll position
+    ImGui::PushID(selectedMenuTab);
+    ImGui::BeginChild("##MenuTabBody", ImVec2(0.0f, 0.0f));
 
-        PluginApi::DrawTab(selectedMenuTab - builtinTabCount, menuResScale, toneMapColor);
+    drawTabContent();
 
-        ImGui::EndChild();
-        ImGui::PopID();
-    }
-    else
-    {
-        const Tab& tab = tabs[selectedMenuTab];
+    ImGui::EndChild();
+    ImGui::PopID();
 
-        // Own ID per tab, so every tab remembers its scroll position
-        ImGui::PushID(selectedMenuTab);
-        ImGui::BeginChild("##MenuTabBody", ImVec2(0.0f, 0.0f));
-
-        if (tab.draw != nullptr)
-            tab.draw(ctx);
-
-        size_t boxCount = 0;
-        const MenuBox* boxes = GetMenuBoxes(boxCount);
-        DrawFn lastSource = nullptr;
-
-        for (size_t i = 0; i < boxCount; i++)
-        {
-            if (strcmp(boxes[i].tab, tab.label) != 0)
-                continue;
-
-            // A function with several boxes is drawn once for all of them
-            if (boxes[i].draw == nullptr)
-            {
-                if (boxes[i].source != lastSource)
-                    boxes[i].source(ctx);
-            }
-            else
-            {
-                boxes[i].draw(ctx);
-            }
-
-            lastSource = boxes[i].source;
-        }
-
-        ImGui::EndChild();
-        ImGui::PopID();
-    }
     ImGui::EndChild();
     ImGui::PopStyleColor();
 }
@@ -10688,8 +11490,11 @@ void MenuCommon::RenderUpscalerTimeGraph(RenderMenuContext& ctx)
 
 void MenuCommon::RenderMainMenuFooter(RenderMenuContext& ctx)
 {
-    ImGui::Separator();
-    ImGui::Spacing();
+    if (!ModernTheme::IsActive())
+    {
+        ImGui::Separator();
+        ImGui::Spacing();
+    }
 
     // Placed by hand instead of using a table or SameLine. Both of them carry the text baseline of the
     // first graph over to the second one, which made it sit a few pixels lower
@@ -10773,24 +11578,64 @@ void MenuCommon::RenderShaderTimes(RenderMenuContext& ctx)
     }
 }
 
+static constexpr auto wikiTooltip = "Compatibility list, known issues and FG options explained";
+
+static void OpenWiki()
+{
+    ImGui::GetPlatformIO().Platform_OpenInShellFn(ImGui::GetCurrentContext(),
+                                                  "https://github.com/optiscaler/OptiScaler/wiki");
+}
+
 void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
 {
     auto config = ctx.config;
     auto& io = ctx.io;
 
-    // BOTTOM LINE ---------------
-    if (ImGui::Button("Open Wiki"))
-    {
-        auto pIO = &ImGui::GetPlatformIO();
-        auto ctx = ImGui::GetCurrentContext();
-        pIO->Platform_OpenInShellFn(ctx, "https://github.com/optiscaler/OptiScaler/wiki");
-    }
-    ShowTooltip("Compatibility list, known issues and FG options explained");
-
-    ImGui::SameLine();
-
     const auto saveLabel = "Save Settings";
     const auto closeLabel = "Close";
+
+    if (ModernTheme::IsActive())
+    {
+        // The wiki is opened by the question mark in the title bar
+        const float spacing = ModernTheme::Units(6.0f);
+        const float buttonsWidth =
+            ModernTheme::DialogButtonWidth(saveLabel) + spacing + ModernTheme::DialogButtonWidth(closeLabel);
+
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - buttonsWidth);
+
+        if (ModernTheme::DialogButton(saveLabel, true))
+            config->SaveIni();
+
+        ImGui::SameLine(0.0f, spacing);
+
+        if (ModernTheme::DialogButton(closeLabel))
+            CloseMenu(io);
+
+        // Status bar, panes of the same width
+        const auto items = GetCompactStatus(ctx.state, config, ctx.currentFeature);
+        const float gap = ModernTheme::Units(2.0f);
+        const float count = (float) items.size();
+        const float width = std::floor((ImGui::GetContentRegionAvail().x - gap * (count - 1.0f)) / count);
+
+        for (size_t i = 0; i < items.size(); i++)
+        {
+            if (i > 0)
+                ImGui::SameLine(0.0f, gap);
+
+            // The last one also takes what's left from the rounding
+            ModernTheme::StatusPane(items[i].label, items[i].text.c_str(), items[i].color,
+                                    i + 1 < items.size() ? width : 0.0f);
+        }
+
+        return;
+    }
+
+    // BOTTOM LINE ---------------
+    if (ImGui::Button("Open Wiki"))
+        OpenWiki();
+    ShowTooltip(wikiTooltip);
+
+    ImGui::SameLine();
 
     auto& style = ImGui::GetStyle();
     float rightButtonsWidth = ImGui::CalcTextSize(saveLabel, nullptr, true).x +
@@ -10805,18 +11650,21 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
     ImGui::SameLine(0.0f, 6.0f);
 
     if (ImGui::Button(closeLabel))
-    {
-        _isVisible = false;
-        hasGamepad = (io.BackendFlags | ImGuiBackendFlags_HasGamepad) > 0;
-        io.BackendFlags &= 30;
-        io.ConfigFlags = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoKeyboard;
+        CloseMenu(io);
+}
 
-        _showMipmapCalcWindow = false;
-        _showHudlessWindow = false;
-        io.MouseDrawCursor = false;
-        io.WantCaptureKeyboard = false;
-        io.WantCaptureMouse = false;
-    }
+void MenuCommon::CloseMenu(ImGuiIO& io)
+{
+    _isVisible = false;
+    hasGamepad = (io.BackendFlags | ImGuiBackendFlags_HasGamepad) > 0;
+    io.BackendFlags &= 30;
+    io.ConfigFlags = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoKeyboard;
+
+    _showMipmapCalcWindow = false;
+    _showHudlessWindow = false;
+    io.MouseDrawCursor = false;
+    io.WantCaptureKeyboard = false;
+    io.WantCaptureMouse = false;
 }
 
 void MenuCommon::RenderMipmapBiasWindow(RenderMenuContext& ctx, ImGuiWindowFlags flags)
@@ -11067,7 +11915,7 @@ void MenuCommon::RenderHudlessResourcesWindow(RenderMenuContext& ctx, ImGuiWindo
 }
 
 // API | GPU | Input, above the tabs
-static void RenderGameInfoRow(State& state, const GpuInformation& primaryGpu)
+static void RenderGameInfoRow(State& state, const GpuInformation& primaryGpu, IFeature* currentFeature)
 {
     // Game name is in the window title
     ScopedCard card;
@@ -11075,7 +11923,7 @@ static void RenderGameInfoRow(State& state, const GpuInformation& primaryGpu)
                               IdentifyGpu::gameUsesDxvk()          ? " (DXVK)"
                               : IdentifyGpu::gameUsesVkd3dProton() ? " (VKD3D)"
                                                                    : "",
-                              primaryGpu.name.c_str(), ApiUpscalerInputName(state.currentInputApiName).c_str());
+                              primaryGpu.name.c_str(), InputApiLabel(state, currentFeature).c_str());
 
     const float avail = ImGui::GetContentRegionAvail().x;
     const float textWidth = ImGui::CalcTextSize(line.c_str()).x;
@@ -11103,6 +11951,9 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     if (!_isVisible)
         return;
 
+    // Overlays keep the regular look
+    ModernTheme::Scope modernScope(modernTheme);
+
     // Check for GPU support once and reuse the result in all menu sections.
     // DXVK might call Vulkan device creation, which would destroy our objects.
     State::Instance().vulkanSkipHooks = true;
@@ -11111,8 +11962,8 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     State::Instance().vulkanSkipHooks = false;
 
     // Overlay font
-    if (config->UseHQFont.value_or_default())
-        ImGui::PushFontSize(std::round(menuResScale * fontSize));
+    if (UsesHQFont())
+        ImGui::PushFontSize(MenuFontSize(menuResScale));
 
     // If overlay is not visible frame needs to be inited
     if (!frameTimesCalculated)
@@ -11142,11 +11993,11 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     ImGuiWindowFlags mainFlags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
-    const float menuWidth = std::min(680.0f * menuResScale, io.DisplaySize.x - 20.0f);
+    const float menuWidth = std::min((modernTheme ? 560.0f : 680.0f) * menuResScale, io.DisplaySize.x - 20.0f);
     const float maxMenuHeight = io.DisplaySize.y - 20.0f;
     const float minMenuHeight = std::min(300.0f * menuResScale, maxMenuHeight);
-    const float menuHeight =
-        std::clamp(config->MenuHeight.value_or(815.0f) * menuResScale, minMenuHeight, maxMenuHeight);
+    const float menuHeight = std::clamp(config->MenuHeight.value_or(modernTheme ? 680.0f : 815.0f) * menuResScale,
+                                        minMenuHeight, maxMenuHeight);
 
     ImGui::SetNextWindowSize(ImVec2(menuWidth, menuHeight), ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints(ImVec2(menuWidth, minMenuHeight), ImVec2(menuWidth, maxMenuHeight));
@@ -11155,13 +12006,22 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     windowTitle = StrFmt("%s - %s###OptiScalerMenu", BuildInfo::ProductName(),
                          state.gameName.empty() ? state.gameExe.c_str() : state.gameName.c_str());
 
-    if (ImGui::Begin(windowTitle.c_str(), NULL, mainFlags))
+    bool menuOpen = true;
+
+    if (ImGui::Begin(windowTitle.c_str(), modernTheme ? &menuOpen : NULL, mainFlags))
     {
+        if (modernTheme)
+        {
+            if (ModernTheme::TitleHelpButton())
+                OpenWiki();
+            ShowTooltip(StrFmt("Open Wiki\n%s", wikiTooltip).c_str());
+        }
+
         // Update and config notices shown above the tabs.
         RenderMainMenuHeaderMessages(ctx);
 
-        // Game name, API, GPU and input, above the tabs.
-        RenderGameInfoRow(state, *ctx.primaryGpu);
+        // API, GPU and input, above the tabs.
+        RenderGameInfoRow(state, *ctx.primaryGpu, ctx.currentFeature);
 
         // Tabs on the left, tab content on the right.
         RenderMainMenuTabs(ctx);
@@ -11219,7 +12079,10 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     RenderMipmapBiasWindow(ctx, flags);
     RenderHudlessResourcesWindow(ctx, flags);
 
-    if (config->UseHQFont.value_or_default())
+    if (!menuOpen)
+        CloseMenu(io);
+
+    if (UsesHQFont())
         ImGui::PopFontSize();
 }
 
@@ -11243,6 +12106,40 @@ bool MenuCommon::RenderMenu()
     // Applied here, the feature isn't safe to read from the plugin's thread, kept until there is one
     if (ctx.currentFeature != nullptr && PluginApi::TakeReInitRequest())
         ReInitUpscaler();
+
+    // A live FG Nvngx switch that failed on the rendering thread, the config goes back to the provider in use here
+    FGNvngxReplacement rollbackType;
+    std::string rollbackCustom;
+
+    // Pending read first: a failed switch stores its rollback before it's no longer pending
+    const bool nvngxSwitchPending = Nvngx_FG::SwitchPending();
+
+    if (Nvngx_FG::TakeRollback(&rollbackType, &rollbackCustom))
+    {
+        const auto& snapshot = nvngxPickSnapshot;
+        const bool toSnapshot = snapshot.has_value() && snapshot->inUse == rollbackType &&
+                                (rollbackType != FGNvngxReplacement::Custom ||
+                                 _stricmp(snapshot->inUseCustom.c_str(), rollbackCustom.c_str()) == 0);
+
+        if (toSnapshot)
+        {
+            // The config as it was when the provider rolled back to was in use, Save Settings writes what it wrote
+            ctx.config->FGNvngxReplacement = snapshot->replacement;
+            ctx.state.fgNvngxCustom = snapshot->custom;
+        }
+        else
+        {
+            ctx.config->FGNvngxReplacement = rollbackType;
+            ctx.state.fgNvngxCustom = rollbackType == FGNvngxReplacement::Custom ? rollbackCustom : std::string();
+        }
+
+        nvngxPickSnapshot.reset();
+    }
+    else if (!nvngxSwitchPending)
+    {
+        // Done, the picked provider is the one in use
+        nvngxPickSnapshot.reset();
+    }
 
     // 1) Collect timing and input state before any ImGui drawing.
     UpdateRenderTiming(ctx);
@@ -11270,7 +12167,9 @@ bool MenuCommon::RenderMenu()
 
         ApplyThemeStyle();
 
-        style.ScaleAllSizes(ctx.menuResScale);
+        if (!modernTheme)
+            style.ScaleAllSizes(ctx.menuResScale);
+
         style.MouseCursorScale = 1.0f;
         CopyMemory(style.Colors, styleold.Colors, sizeof(style.Colors)); // Restore colors
     }
@@ -11395,27 +12294,17 @@ void MenuCommon::Shutdown()
     if (!MenuCommon::_isInited)
         return;
 
-    // if (_oWndProc != nullptr)
-    //{
-    //     auto handle = (HWND) ImGui::GetMainViewport()->PlatformHandleRaw;
-    //     SetLastError(0);
-    //     auto restoreResult = SetWindowLongPtr(handle, GWLP_WNDPROC, (LONG_PTR) _oWndProc);
-    //     auto error = GetLastError();
-
-    //    if (restoreResult == 0 && error != 0)
-    //    {
-    //        LOG_ERROR("Failed to restore old WndProc. Error: {:X}", error);
-    //    }
-
-    //    _oWndProc = nullptr;
-    //}
-
     if (!_isUWP)
         ImGui_ImplWin32_Shutdown();
     else
         ImGui_ImplUwp_Shutdown();
 
     ImGui::DestroyContext();
+
+    // Applied again on the first frame of the next context
+    modernTheme = false;
+    classicFont = nullptr;
+    ModernTheme::ForgetFonts();
 
     // The font was in the destroyed context's atlas
     gOverlayFont = nullptr;

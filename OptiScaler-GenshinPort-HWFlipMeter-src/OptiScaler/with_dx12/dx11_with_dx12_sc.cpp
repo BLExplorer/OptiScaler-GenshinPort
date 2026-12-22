@@ -370,6 +370,12 @@ ULONG STDMETHODCALLTYPE Dx11wDx12SC::Release()
 
         State::Instance().swapchainInteropApi = SwapchainInteropApi::None;
 
+        // XeFG destroys its swapchain context only when no reference to its swapchain is left
+        // (XEFG_SWAPCHAIN_RESULT_ERROR_POINTER_STILL_IN_USE otherwise), so the copies into its backbuffers
+        // finish and our reference goes before the FG releases its swapchain context
+        _WaitForCopyQueueIdle();
+        SafeRelease(_fgSwapChain);
+
         auto fg = State::Instance().currentFG;
         if (fg != nullptr && fg->Mutex.getOwner() != 1 && fg->SwapchainContext() != nullptr)
         {
@@ -602,7 +608,9 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
         // A GPU with no driver extension at all falls through to LatencyFlex, which is a plain CPU timer:
         // it can add delay instead of removing it, and it is not measurable the way the driver's own
         // Anti-Lag 2 is. Refuse rather than pretend it works.
-        if (sleepResult == InputResult::Ok && InputCommon::active_output() == LowLatencyMode::LatencyFlex)
+        const auto fallbackMode = InputCommon::active_output();
+        if (sleepResult == InputResult::Ok &&
+            (fallbackMode == LowLatencyMode::LatencyFlex1 || fallbackMode == LowLatencyMode::LatencyFlex2))
         {
             if (!frameworkGaveUp.exchange(true))
                 LOG_WARN("Low latency: this GPU offers no driver extension for it and the framework fell back to "
@@ -747,6 +755,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers(UINT BufferCount, UINT Widt
         _fgResizedFullscreen = fgFullscreen;
         _fgColorSpaceDirty = true;
         _RefreshCachedSwapchainDesc();
+        _RefreshGlobalSwapchainDesc();
 
         if (Config::Instance()->IsFGEnabled())
         {
@@ -1024,6 +1033,7 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::ResizeBuffers1(UINT BufferCount, UINT Wid
         _fgResizedFullscreen = fgFullscreen;
         _fgColorSpaceDirty = true;
         _RefreshCachedSwapchainDesc();
+        _RefreshGlobalSwapchainDesc();
 
         if (Config::Instance()->IsFGEnabled())
         {
@@ -1614,6 +1624,25 @@ void Dx11wDx12SC::_RefreshCachedSwapchainDesc()
     _bufferCount = ResolveBufferCount(_real, _real1);
     _bufferFormat = ResolveBufferFormat(_real, _real1);
     _currentFakeIndex = _bufferCount > 0 ? _currentFakeIndex % _bufferCount : 0;
+}
+
+// Game recreates its views before the next present, resource tracking and hudfix filter them by swapchain size.
+// Factory seeds the global desc from the FG swapchain, keep doing that so format/count/flags stay FG side.
+void Dx11wDx12SC::_RefreshGlobalSwapchainDesc()
+{
+    auto& state = State::Instance();
+    if (state.currentSwapchain != this || _fgSwapChain == nullptr)
+        return;
+
+    DXGI_SWAP_CHAIN_DESC desc {};
+    if (_fgSwapChain->GetDesc(&desc) != S_OK)
+    {
+        LOG_WARN("Can't get FG swapchain desc!");
+        return;
+    }
+
+    desc.OutputWindow = state.currentSwapchainDesc.OutputWindow;
+    state.currentSwapchainDesc = desc;
 }
 
 // D3D11 always renders to buffer 0, the runtime rotates the buffers

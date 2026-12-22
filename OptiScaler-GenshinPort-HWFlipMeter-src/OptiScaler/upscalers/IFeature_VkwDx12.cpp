@@ -2180,37 +2180,6 @@ bool IFeature_VkwDx12::Init(VkInstance InInstance, VkPhysicalDevice InPD, VkDevi
         return false;
     }
 
-    // Get queue info
-    /*
-    uint32_t queueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(VulkanPhysicalDevice, &queueFamilyCount, nullptr);
-
-    std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(VulkanPhysicalDevice, &queueFamilyCount, queueFamilies.data());
-
-    bool queueFamilyFound = false;
-    for (uint32_t i = 0; i < queueFamilyCount; i++)
-    {
-
-        if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
-        {
-            LOG_DEBUG("Found compute queue family index: {}", i);
-            VulkanQueueFamilyIndex = i;
-            queueFamilyFound = true;
-        }
-    }
-
-    if (!queueFamilyFound)
-    {
-        LOG_ERROR("Failed to find compute queue family!");
-        return false;
-    }
-
-    vkGetDeviceQueue(VulkanDevice, VulkanQueueFamilyIndex, 0, &VulkanGraphicsQueue);
-
-    LOG_DEBUG("VulkanGraphicsQueue: {:X}", (size_t) VulkanGraphicsQueue);
-    */
-
     // Create D3D12 device
     auto result = CreateDx12Device();
 
@@ -2283,6 +2252,7 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
 
     bool dx12EvalResult = false;
     bool interopPrepared = false;
+    bool backendChangeRequested = false;
     do
     {
         if (!ProcessVulkanTextures(InCmdBuffer, InParameters))
@@ -2294,7 +2264,10 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         interopPrepared = true;
 
         if (State::Instance().changeBackend[Handle()->Id])
+        {
+            backendChangeRequested = true;
             break;
+        }
 
         InParameters->Set(NVSDK_NGX_Parameter_Color, (void*) vkColor.Dx12Resource);
         InParameters->Set(NVSDK_NGX_Parameter_MotionVectors, (void*) vkMv.Dx12Resource);
@@ -2321,7 +2294,9 @@ bool IFeature_VkwDx12::Evaluate(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Parameter
         if (interopPrepared)
             AbortPendingInterop(InCmdBuffer, frame);
         RestoreVulkanParameters();
-        return false;
+
+        // A reinit request (e.g. auto exposure enabled) isn't a failure, false makes the caller fall back to FSR 2.2.1
+        return backendChangeRequested;
     }
 
     // The D3D12 feature writes only its view to the shared output, which doesn't hold the game's output.

@@ -47,6 +47,10 @@
 
 #include <nvapi/NvApiHooks.h>
 
+#include <low_latency/input/camera_scan.h>
+#include <low_latency/input/ue_camera.h>
+
+#include <shaders/reproject/CameraGate_Dx12.h>
 #include "spoofing/User32_Spoofing.h"
 
 #include <cwctype>
@@ -112,7 +116,45 @@ uint32_t CheckAgilitySDK(HMODULE exe)
     return 0;
 }
 
-UINT customD3D12SDKVersion = 615;
+constexpr UINT minCustomD3D12SDKVersion = 615;
+
+static std::filesystem::path CustomD3D12CorePath()
+{
+    return std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
+}
+
+// SDK version of the provided D3D12Core.dll (file version 1.<sdk>.x.x), 0 if missing or older than the minimum
+static UINT CustomD3D12SDKVersion()
+{
+    static UINT sdkVersion = []() -> UINT
+    {
+        auto corePath = CustomD3D12CorePath();
+
+        if (std::error_code ec; !std::filesystem::exists(corePath, ec))
+        {
+            LOG_INFO("Custom Agility SDK {} is missing", wstring_to_string(corePath.wstring()));
+            return 0;
+        }
+
+        version_t fileVersion {};
+        if (!Util::GetFileVersion(corePath.wstring(), &fileVersion, nullptr))
+        {
+            LOG_ERROR("Can't read version of {}", wstring_to_string(corePath.wstring()));
+            return 0;
+        }
+
+        if (fileVersion.minor < minCustomD3D12SDKVersion)
+        {
+            LOG_WARN("Custom Agility SDK {} is too old, minimum is {}", fileVersion.minor, minCustomD3D12SDKVersion);
+            return 0;
+        }
+
+        LOG_INFO("Custom Agility SDK Version: {}", fileVersion.minor);
+        return fileVersion.minor;
+    }();
+
+    return sdkVersion;
+}
 
 static void RunAgilityUpgrade(HMODULE dx12Module)
 {
@@ -173,27 +215,26 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
                 pathSet = true;
             }
 
-            auto corePath =
-                std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
+            auto sdkVersion = CustomD3D12SDKVersion();
 
             if (path.empty())
             {
                 LOG_ERROR("Can't upgrade Agility SDK, Opti folder isn't reachable from the exe folder");
             }
-            else if (std::error_code ec; !std::filesystem::exists(corePath, ec))
+            else if (sdkVersion == 0)
             {
-                LOG_ERROR("Can't upgrade Agility SDK, {} is missing", wstring_to_string(corePath.wstring()));
+                LOG_ERROR("Can't upgrade Agility SDK, no usable D3D12Core.dll in D3D12_OptiScaler");
             }
             else
             {
-                hr = sdkConfig->SetSDKVersion(customD3D12SDKVersion, reinterpret_cast<LPCSTR>(path.c_str()));
+                hr = sdkConfig->SetSDKVersion(sdkVersion, reinterpret_cast<LPCSTR>(path.c_str()));
                 if (FAILED(hr))
                 {
                     LOG_ERROR("Failed to upgrade Agility SDK: {0}", hr);
                 }
                 else
                 {
-                    LOG_INFO("Agility SDK upgraded successfully");
+                    LOG_INFO("Agility SDK upgraded successfully to {}", sdkVersion);
                 }
             }
         }
@@ -213,6 +254,14 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
         LOG_ERROR("Failed to detach detour: {:X}", detourResult);
         return;
     }
+}
+
+void RunAgilityUpgradeOnce()
+{
+    static std::once_flag once;
+
+    if (Config::Instance()->FsrAgilitySDKUpgrade.value_or_default())
+        std::call_once(once, [] { RunAgilityUpgrade(GetDllNameWModule(&dx12NamesW)); });
 }
 
 // Remembers the plugin for the menu
@@ -1333,29 +1382,23 @@ static void CheckWorkingMode()
     if (State::Instance().isWindows10 && !State::Instance().isRunningOnLinux &&
         !Config::Instance()->FsrAgilitySDKUpgrade.has_value())
     {
-        auto corePath =
-            std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
+        auto sdkVersion = CustomD3D12SDKVersion();
 
-        if (gameAgilityVersion < customD3D12SDKVersion)
+        if (sdkVersion == 0)
         {
-            if (std::error_code ec; std::filesystem::exists(corePath, ec))
-            {
-                LOG_INFO("Enabling AgilitySDKUpgrade");
-                Config::Instance()->FsrAgilitySDKUpgrade.set_volatile_value(true);
-            }
-            else
-            {
-                LOG_WARN("Game's Agility SDK is older than {}, but AgilitySDKUpgrade can't be enabled, {} is missing",
-                         customD3D12SDKVersion, wstring_to_string(corePath.wstring()));
-            }
+            if (gameAgilityVersion < minCustomD3D12SDKVersion)
+                LOG_WARN("Game's Agility SDK is older than {}, but AgilitySDKUpgrade can't be enabled",
+                         minCustomD3D12SDKVersion);
+        }
+        else if (gameAgilityVersion < sdkVersion)
+        {
+            LOG_INFO("Enabling AgilitySDKUpgrade");
+            Config::Instance()->FsrAgilitySDKUpgrade.set_volatile_value(true);
         }
     }
 
-    // For Agility SDK Upgrade
-    if (Config::Instance()->FsrAgilitySDKUpgrade.value_or_default())
-    {
-        RunAgilityUpgrade(GetDllNameWModule(&dx12NamesW));
-    }
+    if (!_staticLoad)
+        RunAgilityUpgradeOnce();
 
     if ((ShouldLoadSpecialK() || ShouldLoadReShade()) && (!_staticLoad || !HookExeEntry()))
         LoadInjectedDlls();
@@ -1436,6 +1479,9 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
     if (quirks & GameQuirk::CreateSLOnThe2ndDevice)
         stringQuirks.push_back("Create SL on the 2nd device");
 
+    if (quirks & GameQuirk::DeferStreamlineUntilRenderApi)
+        stringQuirks.push_back("Defer Streamline until the rendering API is known (RDR2)");
+
     if (quirks & GameQuirk::XeFGCameraMotionFill)
         stringQuirks.push_back("Fill XeFG input motion vectors with camera motion");
 
@@ -1450,6 +1496,12 @@ static void printQuirks(flag_set<GameQuirk>& quirks)
 
     if (quirks & GameQuirk::PadToMaxUpscaleSize)
         stringQuirks.push_back("Keep DLSS/XeSS at the max FFX upscale size");
+
+    if (quirks & GameQuirk::ExactSwapchainImageCount)
+        stringQuirks.push_back("Limit Vulkan swapchains to the image count the game asked for");
+
+    if (quirks & GameQuirk::NvngxSwapchainUpgrade)
+        stringQuirks.push_back("Create the game's swapchain through Streamline");
 
     state->detectedQuirks.append_range(stringQuirks);
     for (auto& stringQuirk : stringQuirks)
@@ -1647,7 +1699,11 @@ void CheckMemoryForProxies()
 
     XeSSProxy::InitXeSS();
     XeSSProxy::InitXeSSDx11();
-    XeFGProxy::InitXeFG();
+
+    // Preloaded, the game shares Opti's XeFG and may enable it, taking the swapchain from Streamline's DLSSG
+    if (State::Instance().activeFgOutput == FGOutput::XeFG || State::Instance().activeFgInput == FGInput::XeFG)
+        XeFGProxy::InitXeFG();
+
     XeLLProxy::InitXeLL();
     XeFGInputs::Hook(gameXeFG);
 
@@ -1656,6 +1712,8 @@ void CheckMemoryForProxies()
 
 DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
 {
+    RunAgilityUpgradeOnce();
+
     // TODO: dxvk deadlocks when the game and identify gpu calls create at the same time
     // Sleep(1000);
 
@@ -1788,6 +1846,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             return true;
         }
 
+        // Our hooks would point into unloaded code if a loader frees us (Diablo IV's diablo_iv_loader does)
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR) hModule,
+                           &pinned);
+
 #ifdef _DEBUG // VER_PRE_RELEASE
         // Enable file logging for pre builds
         Config::Instance()->LogToFile.set_volatile_value(true);
@@ -1844,8 +1907,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         // Ensure valid FG configuration
         if (State::Instance().activeFgOutput == FGOutput::NoFG && State::Instance().activeFgInput != FGInput::NoFG &&
-            State::Instance().activeFgInput != FGInput::NvngxFG &&
-            State::Instance().activeFgInput != FGInput::ForceXeLL)
+            State::Instance().activeFgInput != FGInput::NvngxFG)
         {
             spdlog::warn("FG Input {} without an FG Output, using none",
                          magic_enum::enum_name(State::Instance().activeFgInput));
@@ -2198,7 +2260,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
             HookFSR3ExeInputs();
         }
-        // HookFfxExeInputs();
 
         if (State::Instance().activeFgInput == FGInput::FSRFG30)
         {
@@ -2258,15 +2319,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     case DLL_PROCESS_DETACH:
         State::Instance().isShuttingDown = true;
 
-        // Unhooking and cleaning stuff causing issues during shutdown.
-        // Disabled for now to check if it cause any issues
-        // UnhookApis();
-        // unhookStreamline();
-        // unhookGdi32();
-        // unhookWintrust();
-        // unhookCrypt32();
-        // unhookAdvapi32();
-        // DetachHooks();
+        // Not null: the process is exiting, not just unloading the DLL
+        if (lpReserved != nullptr)
+            CameraGate_Dx12::OnProcessExit();
+
+        // Its threads log, they end before the logger
+        UeCamera::Shutdown();
+        CameraScan::Shutdown();
+
+        // Hooks are left in place, removing them caused issues during shutdown
 
         if (skModule != nullptr)
             NtdllProxy::FreeLibrary_Ldr(skModule);
